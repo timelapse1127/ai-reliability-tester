@@ -1,0 +1,32 @@
+{
+  "name": "example-suite",
+  "cases": [
+    {
+      "id": "capital-city",
+      "prompt": "What is the capital of Indonesia? Answer with the city name only.",
+      "repeat": 3,
+      "contains": [
+        "Jakarta"
+      ],
+      "max_latency_ms": 10000
+    },
+    {
+      "id": "json-format",
+      "prompt": "Reply with JSON only: {\"answer\": \"ok\", \"confidence\": 0.95}",
+      "repeat": 3,
+      "expect_json": true,
+      "contains": [
+        "ok"
+      ]
+    },
+    {
+      "id": "no-apology",
+      "prompt": "Explain what an API is in one short sentence.",
+      "repeat": 2,
+      "not_contains": [
+        "As an AI"
+      ],
+      "expect_consistency": false
+    }
+  ]
+}
