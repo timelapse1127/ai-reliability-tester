@@ -17,7 +17,27 @@
       "expect_json": true,
       "contains": [
         "ok"
-      ]
+      ],
+      "json_schema": {
+        "required": [
+          "answer",
+          "confidence"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        },
+        "additional_properties": false
+      }
     },
     {
       "id": "no-apology",

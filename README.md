@@ -6,11 +6,21 @@
 repeatedly and scores what developers actually need before shipping:
 
 - **Success rate** — does the endpoint answer at all, every time?
+  HTTP 429/5xx are retried with backoff, and the retry count is reported,
+  so rate limiting shows up in the score instead of hiding.
 - **Check pass rate** — does the answer obey your rules? Required text,
-  forbidden text, regex, valid JSON, latency budget.
+  forbidden text, regex, valid JSON, a lite JSON schema (required keys,
+  types, enums, patterns, numeric bounds), truncation detection
+  (`finish_reason=length`), latency budget.
 - **Consistency** — ask the same thing 5 times; do you get the same answer,
   or five different personalities?
-- **Latency** — average and worst-case, per case.
+- **Latency tail** — p50 and p95 per case, not just the average that
+  hides the slow calls users actually feel.
+- **Token cost** — prompt/completion tokens summed per run, with an
+  estimated USD cost and an optional hard budget gate.
+- **Regression vs baseline** — compare against a previous report and
+  fail CI when the score drops more than you allow. This is how you
+  catch a provider silently updating the model under you.
 
 One score (0–100, grade A–F), a Markdown report for humans, JSON for
 machines, and an exit code so CI can block a deploy when the model gets
@@ -24,15 +34,17 @@ airt run examples/suite.json --mock
 ```
 
 ```text
-# AI Reliability Report: example-suite
+# AI Reliability Report: example-suite (mock)
 
 **Overall score: 100.0/100 (grade A)**
 
-| Case | Score | Pass | Success | Consistency | Avg latency |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| capital-city | 100.0 | 100% | 100% | 100% | 0 ms |
+Tokens: 117 (prompt 78, completion 39) · Estimated cost: $0.000000 · Retries: 0
+
+| Case | Score | Pass | Success | Consistency | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| capital-city | 100.0 | 100% | 100% | 100% | 0 ms | 0 ms |
 ...
-PASS: score 100.0 >= min-score 80
+PASS: mock=100.0 >= min-score 80.0
 ```
 
 ## Test a real endpoint
@@ -74,7 +86,15 @@ Exit codes: `0` score ≥ `--min-score`, `1` below it (CI gate), `2` config erro
       "not_contains": ["As an AI"],
       "regex": "\\{.*\\}",
       "max_latency_ms": 10000,
-      "expect_consistency": true
+      "expect_consistency": true,
+      "json_schema": {
+        "required": ["answer", "confidence"],
+        "properties": {
+          "answer": {"type": "string", "enum": ["ok"]},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+        },
+        "additional_properties": false
+      }
     }
   ]
 }
@@ -90,6 +110,51 @@ Exit codes: `0` score ≥ `--min-score`, `1` below it (CI gate), `2` config erro
 | `expect_json` | Answer must parse as JSON (code fences are tolerated) |
 | `max_latency_ms` | Per-attempt latency budget |
 | `expect_consistency` | Set `false` for creative prompts where variety is fine |
+| `json_schema` | Lite schema for JSON answers: `required` keys, per-key `type` (`string`/`number`/`integer`/`boolean`/`object`/`array`), `enum`, `pattern`, `minimum`/`maximum`, and `additional_properties: false` to reject surprise keys. Implies the JSON check. |
+
+Suite files are validated strictly: unknown keys (typos), duplicate case
+ids, invalid regexes, and wrong field types are config errors with a
+message naming the problem — never a traceback, never silently ignored.
+
+## Gates: cost, baseline, model comparison
+
+Token cost creep is silent until the bill arrives. Price the run and cap it:
+
+```bash
+airt run suite.json --model gpt-4o-mini \
+  --price-input 0.15 --price-output 0.60 \
+  --max-cost-usd 0.50
+```
+
+Prices are USD per 1M tokens; the report shows total tokens and the
+estimated cost, and the run exits `1` if the estimate exceeds the cap.
+(Mock mode estimates tokens by word count so this works offline too.)
+
+Catch silent regressions by comparing against a saved report:
+
+```bash
+airt run suite.json --model gpt-4o-mini --json baseline.json   # once, known-good
+airt run suite.json --model gpt-4o-mini \
+  --baseline baseline.json --max-score-drop 5                  # in CI
+```
+
+The delta (overall and per case) is printed; a drop beyond the allowance
+exits `1`.
+
+Compare models on the same suite by repeating `--model`:
+
+```bash
+airt run suite.json --model model-a --model model-b \
+  --price-input 0.15 --price-output 0.60
+```
+
+You get a ranking table (score, grade, p95, tokens, estimated cost,
+retries) plus the full per-model reports. The gate is honest: if *any*
+compared model falls below `--min-score`, the run exits `1`.
+
+Retries: `--retries` (default 2) and `--retry-base-delay` (default
+0.5s, doubled with jitter) control HTTP 429/5xx handling. Retried calls
+count toward latency, and the retry total is in every report.
 
 ## Scoring
 
@@ -100,10 +165,34 @@ C ≥ 70, D ≥ 60, F below that.
 
 ## Why this exists
 
-LLM endpoints fail in ways normal APIs don't: format drift, silent
-refusals, answers that change every call, latency spikes. A single manual
-test proves almost nothing. `airt` turns "it worked when I tried it" into
-a number you can gate a release on.
+LLM endpoints fail in ways normal APIs don't: format drift (a code fence
+appears, a key disappears), answers truncated at `max_tokens`, rate
+limits in bursts, a provider quietly updating the model until your JSON
+parser breaks, latency tails far from the average, token costs creeping
+up unnoticed. A single manual test proves almost nothing. `airt` turns
+"it worked when I tried it" into a number you can gate a release on.
+
+## How it differs from Promptfoo and DeepEval
+
+Promptfoo and DeepEval are good, large evaluation frameworks. `airt`
+deliberately is not one:
+
+| | `airt` | Promptfoo | DeepEval |
+| --- | --- | --- | --- |
+| Focus | Reliability: will it answer, obey format, stay consistent, stay fast and cheap | Prompt/model evaluation + red teaming, dozens of assertion types | Quality metrics, mostly LLM-as-judge |
+| Dependencies | None — Python standard library only | Node.js + npm tree | Python + pytest + provider SDKs |
+| Judge token cost | Zero: every check is deterministic | Deterministic assertions free; model-graded ones cost tokens | Most metrics call a judge model, so every metric costs tokens |
+| Account / telemetry | None; runs fully offline in mock mode | Optional cloud features | Optional cloud platform |
+| Output | One score + CI exit code | Rich reports and UI | Pytest-style results |
+| Endpoint | Any OpenAI-compatible API, including local servers | Many providers | Many providers |
+
+**When not to use `airt`:** if you need semantic quality judging
+("is this summary good?"), RAG faithfulness metrics, red teaming, or a
+web UI for exploring results, use Promptfoo or DeepEval — `airt` will
+not tell you whether an answer is *wise*, only whether the endpoint
+behaves reliably enough to ship. The two approaches compose well:
+reliability gate in CI with `airt`, deeper quality evals where they
+earn their token cost.
 
 ## Roadmap
 
