@@ -17,6 +17,11 @@ repeatedly and scores what developers actually need before shipping:
   that break agents: no call, wrong tool, hallucinated tool name,
   arguments that don't parse or don't match your schema, and
   over-triggering on questions that needed no tool at all.
+- **Streaming reliability** — TTFT p50/p95/p99 (p99 flagged when the
+  sample is too small to trust), first *visible* output vs first
+  token, inter-token latency, completion rate, and a termination
+  taxonomy that blames the model only for provider errors and
+  stalls — never for your network.
 - **Consistency** — ask the same thing 5 times; do you get the same answer,
   or five different personalities?
 - **Latency tail** — p50 and p95 per case, not just the average that
@@ -120,6 +125,9 @@ Exit codes: `0` score ≥ `--min-score`, `1` below it (CI gate), `2` config erro
 | `expect_tool` | The tool the model must call (must be one of `tools`) |
 | `tool_args_schema` | Lite schema (same shape as `json_schema`) for the expected tool's arguments |
 | `expect_no_tool` | `true` when the right answer is plain text; measures over-triggering |
+| `stream` | `true` to use SSE streaming and measure TTFT/completion |
+| `max_ttft_ms` | Budget for first visible output (requires `stream`) |
+| `stall_timeout_ms` | No-bytes gap that counts as a stalled stream (default 10000) |
 
 Suite files are validated strictly: unknown keys (typos), duplicate case
 ids, invalid regexes, and wrong field types are config errors with a
@@ -167,6 +175,50 @@ are tolerated: arguments as a JSON string or an object, legacy
 
 Try it offline: `airt run examples/tool-suite.json --mock` (the mock
 calls the expected tool with schema-shaped arguments).
+
+## Streaming reliability
+
+Set `"stream": true` on a case and `airt` consumes the SSE stream,
+measuring what users actually feel:
+
+```json
+{
+  "id": "streaming-capital",
+  "prompt": "What is the capital of Indonesia?",
+  "repeat": 5,
+  "contains": ["Jakarta"],
+  "stream": true,
+  "max_ttft_ms": 5000,
+  "stall_timeout_ms": 10000
+}
+```
+
+Per case and per run you get TTFT p50/p95/p99 (p99 is flagged
+unreliable below 20 samples — with a handful of repeats it is
+noise), first-visible-output p50/p95 (reasoning tokens and leading
+whitespace are not "visible"), inter-token latency average and
+minimum, stream completion rate, and partial-response counts.
+
+Every stream that does not finish cleanly is classified, because
+*why* it died decides whose fault it is:
+
+| Termination | Meaning | Counts against the model? |
+| --- | --- | --- |
+| `complete` | `[DONE]` or a finish reason arrived | — |
+| `provider` | Error chunk, or stream ended with neither (unexpected termination) | yes |
+| `stalled` | No bytes for `stall_timeout_ms` | yes |
+| `network` | Connection died mid-stream | no |
+| `timeout` | Your overall `--timeout` budget ran out | no |
+| `app` | Body was not parseable SSE | no |
+
+Network/timeout/app terminations still lower the completion rate
+and appear in the report, but they never dent the success or pass
+rate. Baseline comparison tracks TTFT p95 and completion deltas,
+and a completion drop over 10 points fails the regression gate —
+that is how a provider silently degrading streaming gets caught.
+
+Try it offline: `airt run examples/stream-suite.json --mock` (the
+mock emits deterministic synthetic stream timings).
 
 ## Gates: cost, baseline, model comparison
 

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+Streaming reliability: TTFT is what users feel, and a stream that
+dies halfway is not always the model's fault.
+
+### Added
+- Suite `"stream": true` per case (SSE), with `max_ttft_ms` budget
+  (measured to first *visible* output, not reasoning/whitespace)
+  and `stall_timeout_ms` (default 10000).
+- Per attempt and per run: TTFT p50/p95/p99 (p99 flagged unreliable
+  below 20 samples), first-visible p50/p95, inter-token latency
+  average + minimum, stream completion rate, partial-response
+  count, termination counts. Markdown section + JSON fields;
+  model comparison gains TTFT p95 and completion columns.
+- Termination taxonomy with fault attribution: `provider` (error
+  chunk, unexpected termination) and `stalled` count against the
+  model; `network`, `timeout`, and `app` (unparseable/non-SSE body)
+  are reported as events and never dent success/pass rates.
+- Baseline comparison includes TTFT p95 and completion-rate deltas;
+  a completion drop over 10 points fails the regression gate.
+- Tolerant SSE parsing (comments, event/id fields, multi-line data,
+  CRLF), streamed tool-call fragment assembly, usage from the final
+  chunk, offline mock streaming, `examples/stream-suite.json`.
+
 ## 0.3.0
 
 Tool-call reliability release: agents break when the model calls the
