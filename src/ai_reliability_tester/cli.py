@@ -2,15 +2,17 @@
 
 Run the same prompts against an OpenAI-compatible chat endpoint several
 times and measure what developers actually care about before shipping:
-does it answer, does it obey format/content checks, how consistent is it,
-how slow is the tail (p50/p95), what does it cost, and did it regress
-versus a baseline?  Standard library only -- no dependencies to install.
+does it answer, does it obey format/content checks, does it call the
+right tools with valid arguments, how consistent is it, how slow is
+the tail (p50/p95), what does it cost, and did it regress versus a
+baseline?  Standard library only -- no dependencies to install.
 """
 
 from __future__ import annotations
 
 import argparse
 import difflib
+import inspect
 import json
 import os
 import random
@@ -23,9 +25,24 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
-Caller = Callable[[str], dict[str, Any]]
+# A caller receives (prompt, case); one-argument callers (prompt only)
+# from earlier versions are still accepted by run_suite.
+Caller = Callable[..., dict[str, Any]]
+
+WEATHER_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the weather forecast for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
 
 EXAMPLE_SUITE: dict[str, Any] = {
     "name": "example-suite",
@@ -53,6 +70,19 @@ EXAMPLE_SUITE: dict[str, Any] = {
             },
         },
         {
+            "id": "weather-tool",
+            "prompt": "What is the weather in Jakarta tomorrow?",
+            "repeat": 3,
+            "tools": [WEATHER_TOOL],
+            "expect_tool": "get_weather",
+            "tool_args_schema": {
+                "required": ["city"],
+                "properties": {
+                    "city": {"type": "string", "enum": ["Jakarta"]},
+                },
+            },
+        },
+        {
             "id": "no-apology",
             "prompt": "Explain what an API is in one short sentence.",
             "repeat": 2,
@@ -70,7 +100,16 @@ class ConfigError(Exception):
 CASE_KEYS = {
     "id", "prompt", "repeat", "contains", "not_contains", "regex",
     "expect_json", "expect_consistency", "max_latency_ms", "json_schema",
+    "tools", "expect_tool", "tool_args_schema", "expect_no_tool",
 }
+TOOL_KEYS = {"type", "function"}
+FUNCTION_KEYS = {"name", "description", "parameters", "strict"}
+# Failure taxonomy for tool calls; the prefix of each failure reason
+# names its category so reports can count them.
+TOOL_FAILURE_CATEGORIES = (
+    "no-call", "wrong-tool", "hallucinated-tool", "bad-args",
+    "over-trigger", "wrong-finish-reason",
+)
 SCHEMA_KEYS = {"required", "properties", "additional_properties"}
 PROPERTY_KEYS = {"type", "enum", "pattern", "minimum", "maximum"}
 SCHEMA_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
@@ -80,59 +119,142 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _validate_schema(schema: Any, where: str) -> None:
+def _validate_schema(schema: Any, where: str, label: str = "json_schema") -> None:
     if not isinstance(schema, dict):
-        raise ConfigError(f'{where}: "json_schema" must be an object')
+        raise ConfigError(f'{where}: "{label}" must be an object')
     unknown = set(schema) - SCHEMA_KEYS
     if unknown:
-        raise ConfigError(f"{where}: unknown json_schema key(s): {sorted(unknown)}")
+        raise ConfigError(f"{where}: unknown {label} key(s): {sorted(unknown)}")
     required = schema.get("required", [])
     if not isinstance(required, list) or not all(
         isinstance(k, str) and k for k in required
     ):
-        raise ConfigError(f'{where}: json_schema "required" must be a list of strings')
+        raise ConfigError(f'{where}: {label} "required" must be a list of strings')
     if "additional_properties" in schema and not isinstance(
         schema["additional_properties"], bool
     ):
         raise ConfigError(f'{where}: "additional_properties" must be true or false')
     properties = schema.get("properties", {})
     if not isinstance(properties, dict):
-        raise ConfigError(f'{where}: json_schema "properties" must be an object')
+        raise ConfigError(f'{where}: {label} "properties" must be an object')
     for key, spec in properties.items():
-        _validate_property(key, spec, where)
+        _validate_property(key, spec, where, label)
 
 
-def _validate_property(key: str, spec: Any, where: str) -> None:
+def _validate_property(key: str, spec: Any, where: str, label: str = "json_schema") -> None:
     if not isinstance(spec, dict):
-        raise ConfigError(f'{where}: json_schema property "{key}" must be an object')
+        raise ConfigError(f'{where}: {label} property "{key}" must be an object')
     unknown = set(spec) - PROPERTY_KEYS
     if unknown:
         raise ConfigError(
-            f'{where}: unknown key(s) {sorted(unknown)} in json_schema property "{key}"'
+            f'{where}: unknown key(s) {sorted(unknown)} in {label} property "{key}"'
         )
     if "type" in spec and spec["type"] not in SCHEMA_TYPES:
         raise ConfigError(
-            f'{where}: json_schema property "{key}" has unknown type {spec["type"]!r}'
+            f'{where}: {label} property "{key}" has unknown type {spec["type"]!r}'
         )
     if "enum" in spec and (not isinstance(spec["enum"], list) or not spec["enum"]):
-        raise ConfigError(f'{where}: json_schema property "{key}" enum must be a non-empty list')
+        raise ConfigError(f'{where}: {label} property "{key}" enum must be a non-empty list')
     if "pattern" in spec:
         if not isinstance(spec["pattern"], str):
-            raise ConfigError(f'{where}: json_schema property "{key}" pattern must be a string')
+            raise ConfigError(f'{where}: {label} property "{key}" pattern must be a string')
         try:
             re.compile(spec["pattern"])
         except re.error as exc:
             raise ConfigError(
-                f'{where}: json_schema property "{key}" pattern is invalid: {exc}'
+                f'{where}: {label} property "{key}" pattern is invalid: {exc}'
             ) from exc
     for bound in ("minimum", "maximum"):
         if bound in spec and not _is_number(spec[bound]):
-            raise ConfigError(f'{where}: json_schema property "{key}" {bound} must be a number')
+            raise ConfigError(f'{where}: {label} property "{key}" {bound} must be a number')
     if (
         "minimum" in spec and "maximum" in spec
         and spec["minimum"] > spec["maximum"]
     ):
-        raise ConfigError(f'{where}: json_schema property "{key}" minimum exceeds maximum')
+        raise ConfigError(f'{where}: {label} property "{key}" minimum exceeds maximum')
+
+
+def declared_tool_names(case: dict[str, Any]) -> list[str]:
+    """Names of the tools a case declares, in declaration order."""
+    names = []
+    for tool in case.get("tools") or []:
+        if isinstance(tool, dict):
+            function = tool.get("function")
+            if isinstance(function, dict) and isinstance(function.get("name"), str):
+                names.append(function["name"])
+    return names
+
+
+def _validate_tools(case: dict[str, Any], where: str) -> None:
+    tools = case.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list) or not tools:
+            raise ConfigError(f'{where}: "tools" must be a non-empty list')
+        seen: set[str] = set()
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise ConfigError(f'{where}: each entry in "tools" must be an object')
+            unknown = set(tool) - TOOL_KEYS
+            if unknown:
+                raise ConfigError(
+                    f"{where}: unknown key(s) {sorted(unknown)} in a tool (typo?)"
+                )
+            if tool.get("type", "function") != "function":
+                raise ConfigError(
+                    f'{where}: tool "type" must be "function", got {tool.get("type")!r}'
+                )
+            function = tool.get("function")
+            if not isinstance(function, dict):
+                raise ConfigError(f'{where}: each tool needs a "function" object')
+            unknown = set(function) - FUNCTION_KEYS
+            if unknown:
+                raise ConfigError(
+                    f"{where}: unknown key(s) {sorted(unknown)} in a tool function (typo?)"
+                )
+            name = function.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ConfigError(f'{where}: tool function "name" must be a non-empty string')
+            if name in seen:
+                raise ConfigError(f'{where}: duplicate tool name "{name}"')
+            seen.add(name)
+            if "description" in function and not isinstance(function["description"], str):
+                raise ConfigError(f'{where}: tool "{name}" description must be a string')
+            if "parameters" in function and not isinstance(function["parameters"], dict):
+                raise ConfigError(f'{where}: tool "{name}" parameters must be an object')
+            if "strict" in function and not isinstance(function["strict"], bool):
+                raise ConfigError(f'{where}: tool "{name}" strict must be true or false')
+    names = declared_tool_names(case)
+    expect_tool = case.get("expect_tool")
+    if expect_tool is not None:
+        if not isinstance(expect_tool, str) or not expect_tool.strip():
+            raise ConfigError(f'{where}: "expect_tool" must be a non-empty string')
+        if not names:
+            raise ConfigError(f'{where}: "expect_tool" requires "tools" to be declared')
+        if expect_tool not in names:
+            raise ConfigError(
+                f'{where}: "expect_tool" {expect_tool!r} is not one of the '
+                f"declared tools {names}"
+            )
+    expect_no_tool = case.get("expect_no_tool")
+    if expect_no_tool is not None:
+        if not isinstance(expect_no_tool, bool):
+            raise ConfigError(f'{where}: "expect_no_tool" must be true or false')
+        if expect_no_tool and not names:
+            raise ConfigError(
+                f'{where}: "expect_no_tool" requires "tools" to be declared '
+                "(otherwise there is nothing to over-trigger)"
+            )
+        if expect_no_tool and expect_tool is not None:
+            raise ConfigError(
+                f'{where}: "expect_no_tool" and "expect_tool" contradict each other'
+            )
+    if "tool_args_schema" in case:
+        if expect_tool is None:
+            raise ConfigError(
+                f'{where}: "tool_args_schema" requires "expect_tool" '
+                "(it validates that tool's arguments)"
+            )
+        _validate_schema(case["tool_args_schema"], where, label="tool_args_schema")
 
 
 def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
@@ -175,6 +297,7 @@ def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
             raise ConfigError(f'{where}: "max_latency_ms" must be a non-negative number')
     if "json_schema" in case:
         _validate_schema(case["json_schema"], where)
+    _validate_tools(case, where)
 
 
 def load_suite(path: str | Path) -> dict[str, Any]:
@@ -200,24 +323,82 @@ def load_suite(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def mock_caller(prompt: str) -> dict[str, Any]:
+def _mock_tool_arguments(function: dict[str, Any], prompt: str) -> dict[str, Any]:
+    """Plausible deterministic arguments from a tool's parameter schema."""
+    parameters = function.get("parameters") or {}
+    properties = parameters.get("properties") or {}
+    required = parameters.get("required") or []
+    arguments: dict[str, Any] = {}
+    for key, spec in properties.items():
+        if not isinstance(spec, dict):
+            continue
+        if "enum" in spec and spec["enum"]:
+            arguments[key] = spec["enum"][0]
+        elif key in required:
+            kind = spec.get("type", "string")
+            if kind == "string":
+                arguments[key] = "Jakarta" if "jakarta" in prompt.lower() else "example"
+            elif kind in ("number", "integer"):
+                arguments[key] = 1
+            elif kind == "boolean":
+                arguments[key] = True
+            elif kind == "array":
+                arguments[key] = []
+            elif kind == "object":
+                arguments[key] = {}
+    for key in required:
+        arguments.setdefault(key, "example")
+    return arguments
+
+
+def mock_caller(
+    prompt: str, case: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Deterministic offline responder, for demos and CI smoke tests.
 
     Token usage is a rough word-count estimate so cost reporting can be
-    exercised offline; it is not a real tokenizer.
+    exercised offline; it is not a real tokenizer.  When the case
+    declares tools, the mock calls the expected tool (or the first
+    declared one) with schema-shaped arguments, unless the case
+    expects no tool call.
     """
     start = time.perf_counter()
     low = prompt.lower()
-    if "json" in low:
+    tool_calls: list[dict[str, Any]] = []
+    finish_reason = None
+    tools = (case or {}).get("tools") or []
+    if tools and not (case or {}).get("expect_no_tool"):
+        expected = (case or {}).get("expect_tool")
+        chosen = next(
+            (t for t in tools if t["function"]["name"] == expected), tools[0]
+        )
+        function = chosen["function"]
+        arguments = _mock_tool_arguments(function, prompt)
+        # The expected-args schema may pin values (e.g. an enum city);
+        # honor it so the offline demo passes its own checks.
+        schema = (case or {}).get("tool_args_schema") or {}
+        for key, spec in (schema.get("properties") or {}).items():
+            if isinstance(spec, dict) and spec.get("enum"):
+                arguments[key] = spec["enum"][0]
+        tool_calls = [{
+            "name": function["name"],
+            "arguments": json.dumps(arguments),
+        }]
+        text = ""
+        finish_reason = "tool_calls"
+    elif "json" in low:
         text = '{"answer": "ok", "confidence": 0.95}'
     elif "capital of indonesia" in low or "ibu kota indonesia" in low:
         text = "Jakarta"
     else:
         text = f"Mock response to: {prompt.strip()[:80]}"
     prompt_tokens = len(prompt.split())
-    completion_tokens = len(text.split())
+    completion_tokens = len(text.split()) + sum(
+        len(str(call["arguments"]).split()) for call in tool_calls
+    )
     return {
         "text": text,
+        "tool_calls": tool_calls,
         "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -225,7 +406,7 @@ def mock_caller(prompt: str) -> dict[str, Any]:
             "total_tokens": prompt_tokens + completion_tokens,
         },
         "error": None,
-        "finish_reason": None,
+        "finish_reason": finish_reason,
         "retries": 0,
     }
 
@@ -285,14 +466,18 @@ def http_caller(
     """
     url = base_url.rstrip("/") + "/chat/completions"
 
-    def call(prompt: str) -> dict[str, Any]:
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": temperature,
-            }
-        ).encode("utf-8")
+    def call(
+        prompt: str, case: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        body_payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+        }
+        tools = (case or {}).get("tools")
+        if tools:
+            body_payload["tools"] = tools
+        payload = json.dumps(body_payload).encode("utf-8")
         start = time.perf_counter()
         attempt = 0
         while True:
@@ -328,6 +513,7 @@ def http_caller(
 def _error_result(start: float, message: str, retries: int) -> dict[str, Any]:
     return {
         "text": "",
+        "tool_calls": [],
         "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         "usage": None,
         "error": message,
@@ -336,24 +522,67 @@ def _error_result(start: float, message: str, retries: int) -> dict[str, Any]:
     }
 
 
+def _extract_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize tool calls across OpenAI-compatible provider shapes.
+
+    Handles ``message.tool_calls`` (arguments as a JSON string or,
+    from some providers, already an object), flat ``{name, arguments}``
+    entries, and the legacy ``message.function_call``.  Malformed
+    entries keep their raw shape under a ``None`` name so the checker
+    can report them instead of crashing.
+    """
+    calls: list[dict[str, Any]] = []
+    raw_calls = message.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for entry in raw_calls:
+            if not isinstance(entry, dict):
+                calls.append({"name": None, "arguments": None})
+                continue
+            function = entry.get("function")
+            if isinstance(function, dict):
+                calls.append({
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments"),
+                })
+            else:
+                calls.append({
+                    "name": entry.get("name"),
+                    "arguments": entry.get("arguments"),
+                })
+    legacy = message.get("function_call")
+    if isinstance(legacy, dict):
+        calls.append({
+            "name": legacy.get("name"),
+            "arguments": legacy.get("arguments"),
+        })
+    return calls
+
+
 def _success_result(start: float, body: Any, retries: int) -> dict[str, Any]:
     latency = round((time.perf_counter() - start) * 1000, 2)
     if not isinstance(body, dict):
         return _error_result(start, "unexpected response shape (not an object)", retries)
     try:
         choice = body["choices"][0]
-        text = _extract_text(choice["message"]["content"])
+        message = choice["message"]
+        if not isinstance(message, dict):
+            raise TypeError("message is not an object")
+        # Tool-call responses often carry null content; that is fine.
+        text = _extract_text(message.get("content"))
+        tool_calls = _extract_tool_calls(message)
     except (KeyError, IndexError, TypeError):
         return {
             "text": "",
+            "tool_calls": [],
             "latency_ms": latency,
             "usage": body.get("usage"),
-            "error": "unexpected response shape (no choices[0].message.content)",
+            "error": "unexpected response shape (no choices[0].message)",
             "finish_reason": None,
             "retries": retries,
         }
     return {
         "text": text,
+        "tool_calls": tool_calls,
         "latency_ms": latency,
         "usage": body.get("usage"),
         "error": None,
@@ -430,6 +659,95 @@ def _parse_json_answer(text: str) -> Any:
     return json.loads(candidate)
 
 
+def _parse_tool_arguments(call: dict[str, Any]) -> tuple[Any, str | None]:
+    """Return (arguments, error). Arguments may be a dict, a JSON
+    string, or empty (treated as {}); anything else is bad-args."""
+    arguments = call.get("arguments")
+    if arguments is None or arguments == "":
+        return {}, None
+    if isinstance(arguments, dict):
+        return arguments, None
+    if isinstance(arguments, str):
+        try:
+            return json.loads(arguments), None
+        except json.JSONDecodeError as exc:
+            return None, f"arguments are not valid JSON ({exc.msg})"
+    return None, f"arguments have unexpected type {_type_name(arguments)}"
+
+
+def check_tool_calls(
+    case: dict[str, Any], result: dict[str, Any]
+) -> list[str]:
+    """Deterministic tool-call checks with a named failure taxonomy.
+
+    Categories: no-call, wrong-tool, hallucinated-tool, bad-args,
+    over-trigger, wrong-finish-reason.  Runs whenever the case
+    declares tools; hallucinated names and unparseable arguments are
+    flagged even without an expected tool.
+    """
+    declared = declared_tool_names(case)
+    if not declared:
+        return []
+    calls = result.get("tool_calls") or []
+    failures: list[str] = []
+    names = [call.get("name") for call in calls]
+    for name in names:
+        if name not in declared:
+            failures.append(
+                f"tool-call hallucinated-tool: {name!r} is not one of the "
+                f"declared tools {declared}"
+            )
+    if case.get("expect_no_tool"):
+        if calls:
+            failures.append(
+                "tool-call over-trigger: expected a plain text answer, "
+                f"but the model called {names}"
+            )
+        return failures
+    expected = case.get("expect_tool")
+    if expected is not None:
+        if not calls:
+            failures.append(
+                f"tool-call no-call: expected tool {expected!r} "
+                "but the model called no tool"
+            )
+        elif expected not in names:
+            wrong = [n for n in names if n in declared]
+            if wrong:
+                failures.append(
+                    f"tool-call wrong-tool: expected {expected!r}, "
+                    f"model called {wrong}"
+                )
+        finish = result.get("finish_reason")
+        if calls and finish is not None and finish != "tool_calls":
+            failures.append(
+                "tool-call wrong-finish-reason: expected "
+                f"'tool_calls', got {finish!r}"
+            )
+    schema = case.get("tool_args_schema")
+    for call in calls:
+        arguments, error = _parse_tool_arguments(call)
+        if error is not None:
+            failures.append(
+                f"tool-call bad-args: {call.get('name')!r} {error}"
+            )
+            continue
+        if schema is not None and call.get("name") == expected:
+            for failure in validate_json_schema(arguments, schema):
+                failures.append(
+                    "tool-call bad-args: "
+                    + failure.removeprefix("JSON schema: ")
+                )
+    return failures
+
+
+def tool_failure_category(failure: str) -> str | None:
+    for category in TOOL_FAILURE_CATEGORIES:
+        if failure.startswith(f"tool-call {category}:"):
+            return category
+    return None
+
+
 def check_response(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
     """Return a list of failure reasons; empty means the response passed."""
     failures: list[str] = []
@@ -440,8 +758,9 @@ def check_response(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
             "response truncated (finish_reason=length, hit max_tokens)"
         )
     text = result.get("text", "")
-    if not text.strip():
+    if not text.strip() and not result.get("tool_calls"):
         failures.append("empty response")
+    failures.extend(check_tool_calls(case, result))
     for needle in case.get("contains", []):
         if needle.lower() not in text.lower():
             failures.append(f"missing expected text: {needle!r}")
@@ -526,19 +845,56 @@ def run_suite(
     case_reports = []
     all_latencies: list[float] = []
     total_prompt = total_completion = total_retries = 0
+    tool_attempts = tool_passes = 0
+    total_tool_failures: dict[str, int] = {}
+    # Callers written against v0.2 take only the prompt; newer ones
+    # also receive the case (so they can send its tools).
+    try:
+        caller_takes_case = len(inspect.signature(caller).parameters) >= 2
+    except (TypeError, ValueError):
+        caller_takes_case = True
     for index, case in enumerate(suite["cases"]):
         repeat = case.get("repeat", 1)
         attempts = []
         for _ in range(repeat):
-            result = dict(caller(case["prompt"]))
+            if caller_takes_case:
+                result = dict(caller(case["prompt"], case))
+            else:
+                result = dict(caller(case["prompt"]))
             result.setdefault("finish_reason", None)
             result.setdefault("retries", 0)
+            result.setdefault("tool_calls", [])
             failures = check_response(case, result)
             attempts.append({**result, "failures": failures, "passed": not failures})
         successes = [a for a in attempts if not a.get("error")]
         success_rate = len(successes) / repeat
         pass_rate = sum(1 for a in attempts if a["passed"]) / repeat
-        consist = consistency([a["text"] for a in successes])
+        consist = consistency([
+            a["text"] or json.dumps(a.get("tool_calls") or [], sort_keys=True)
+            for a in successes
+        ])
+        is_tool_case = bool(declared_tool_names(case))
+        tool_failure_counts: dict[str, int] = {}
+        tool_pass_rate = None
+        if is_tool_case:
+            clean = 0
+            for attempt in attempts:
+                categories = [
+                    tool_failure_category(f) for f in attempt["failures"]
+                ]
+                categories = [c for c in categories if c]
+                if not categories and not attempt.get("error"):
+                    clean += 1
+                for category in categories:
+                    tool_failure_counts[category] = (
+                        tool_failure_counts.get(category, 0) + 1
+                    )
+                    total_tool_failures[category] = (
+                        total_tool_failures.get(category, 0) + 1
+                    )
+            tool_pass_rate = round(clean / repeat, 4)
+            tool_attempts += repeat
+            tool_passes += clean
         if case.get("expect_consistency", True):
             score = 100 * (0.4 * success_rate + 0.4 * pass_rate + 0.2 * consist)
         else:
@@ -566,6 +922,8 @@ def run_suite(
                 "prompt_tokens": case_prompt,
                 "completion_tokens": case_completion,
                 "retries": case_retries,
+                "tool_call_pass_rate": tool_pass_rate,
+                "tool_failure_counts": tool_failure_counts,
                 "score": round(score, 2),
                 "attempts": attempts,
             }
@@ -587,6 +945,10 @@ def run_suite(
         "total_tokens": total_prompt + total_completion,
         "estimated_cost_usd": round(cost, 6),
         "total_retries": total_retries,
+        "tool_call_pass_rate": (
+            round(tool_passes / tool_attempts, 4) if tool_attempts else None
+        ),
+        "tool_failure_counts": total_tool_failures,
         "cases": case_reports,
     }
 
@@ -677,6 +1039,26 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {case.get('latency_ms_p50', 0):.0f} ms "
             f"| {case.get('latency_ms_p95', 0):.0f} ms |"
         )
+    tool_cases = [
+        c for c in report["cases"] if c.get("tool_call_pass_rate") is not None
+    ]
+    if tool_cases:
+        overall_rate = report.get("tool_call_pass_rate")
+        lines += [
+            "",
+            f"Tool-call pass rate: {overall_rate:.0%} overall",
+            "",
+        ]
+        for case in tool_cases:
+            counts = case.get("tool_failure_counts") or {}
+            detail = (
+                ", ".join(f"{k} x{v}" for k, v in sorted(counts.items()))
+                if counts else "no tool-call failures"
+            )
+            lines.append(
+                f"- `{_md_cell(case['id'])}`: "
+                f"{case['tool_call_pass_rate']:.0%} ({detail})"
+            )
     baseline = report.get("baseline")
     if baseline:
         lines += [

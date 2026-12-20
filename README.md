@@ -12,6 +12,11 @@ repeatedly and scores what developers actually need before shipping:
   forbidden text, regex, valid JSON, a lite JSON schema (required keys,
   types, enums, patterns, numeric bounds), truncation detection
   (`finish_reason=length`), latency budget.
+- **Tool-call reliability** — declare tools and the tool you expect;
+  every attempt is checked deterministically for the failure modes
+  that break agents: no call, wrong tool, hallucinated tool name,
+  arguments that don't parse or don't match your schema, and
+  over-triggering on questions that needed no tool at all.
 - **Consistency** — ask the same thing 5 times; do you get the same answer,
   or five different personalities?
 - **Latency tail** — p50 and p95 per case, not just the average that
@@ -38,7 +43,7 @@ airt run examples/suite.json --mock
 
 **Overall score: 100.0/100 (grade A)**
 
-Tokens: 117 (prompt 78, completion 39) · Estimated cost: $0.000000 · Retries: 0
+Tokens: 144 (prompt 99, completion 45) · Estimated cost: $0.000000 · Retries: 0
 
 | Case | Score | Pass | Success | Consistency | p50 | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -111,10 +116,57 @@ Exit codes: `0` score ≥ `--min-score`, `1` below it (CI gate), `2` config erro
 | `max_latency_ms` | Per-attempt latency budget |
 | `expect_consistency` | Set `false` for creative prompts where variety is fine |
 | `json_schema` | Lite schema for JSON answers: `required` keys, per-key `type` (`string`/`number`/`integer`/`boolean`/`object`/`array`), `enum`, `pattern`, `minimum`/`maximum`, and `additional_properties: false` to reject surprise keys. Implies the JSON check. |
+| `tools` | OpenAI-style function definitions sent with the request |
+| `expect_tool` | The tool the model must call (must be one of `tools`) |
+| `tool_args_schema` | Lite schema (same shape as `json_schema`) for the expected tool's arguments |
+| `expect_no_tool` | `true` when the right answer is plain text; measures over-triggering |
 
 Suite files are validated strictly: unknown keys (typos), duplicate case
 ids, invalid regexes, and wrong field types are config errors with a
 message naming the problem — never a traceback, never silently ignored.
+
+## Tool-call reliability
+
+Agents fail one broken tool call at a time, and every failure mode is
+checkable without a judge model. Declare the tools, name the one you
+expect, and pin its arguments with the same lite schema:
+
+```json
+{
+  "id": "weather-tool",
+  "prompt": "What is the weather in Jakarta tomorrow?",
+  "repeat": 5,
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "description": "Get the weather forecast for a city.",
+      "parameters": {"type": "object",
+                     "properties": {"city": {"type": "string"}},
+                     "required": ["city"]}
+    }
+  }],
+  "expect_tool": "get_weather",
+  "tool_args_schema": {
+    "required": ["city"],
+    "properties": {"city": {"type": "string", "enum": ["Jakarta"]}}
+  }
+}
+```
+
+Each attempt is classified with a named taxonomy — `no-call`,
+`wrong-tool`, `hallucinated-tool`, `bad-args` (unparseable JSON or a
+schema violation, naming the offending key), `over-trigger` (a tool
+call where `expect_no_tool` wanted plain text), and
+`wrong-finish-reason` — and the report adds a tool-call pass rate per
+case and per run. It feeds the same score, CI gate, and baseline
+comparison as every other check, so a provider update that quietly
+degrades tool calling fails your build. Provider shape differences
+are tolerated: arguments as a JSON string or an object, legacy
+`function_call`, null content on tool responses.
+
+Try it offline: `airt run examples/tool-suite.json --mock` (the mock
+calls the expected tool with schema-shaped arguments).
 
 ## Gates: cost, baseline, model comparison
 
@@ -169,8 +221,10 @@ LLM endpoints fail in ways normal APIs don't: format drift (a code fence
 appears, a key disappears), answers truncated at `max_tokens`, rate
 limits in bursts, a provider quietly updating the model until your JSON
 parser breaks, latency tails far from the average, token costs creeping
-up unnoticed. A single manual test proves almost nothing. `airt` turns
-"it worked when I tried it" into a number you can gate a release on.
+up unnoticed — and, for agents, tool calls that name tools that don't
+exist or carry arguments that don't parse. A single manual test proves
+almost nothing. `airt` turns "it worked when I tried it" into a number
+you can gate a release on.
 
 ## How it differs from Promptfoo and DeepEval
 

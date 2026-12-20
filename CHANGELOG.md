@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0
+
+Tool-call reliability release: agents break when the model calls the
+wrong tool, invents one, or emits arguments that do not parse -- all
+measurable deterministically, no judge model needed.
+
+### Added
+- Suite `tools` (OpenAI function definitions) sent with the request,
+  plus `expect_tool`, `tool_args_schema` (the lite schema from 0.2.0
+  applied to the expected tool's arguments), and `expect_no_tool`
+  for measuring over-triggering on plain-text questions.
+- Named tool-call failure taxonomy in every report: `no-call`,
+  `wrong-tool`, `hallucinated-tool`, `bad-args`, `over-trigger`,
+  `wrong-finish-reason`, with a tool-call pass rate per case and per
+  run (Markdown section + JSON fields) feeding the existing score,
+  CI gate, and baseline comparison.
+- Tolerant tool-call parsing across OpenAI-compatible providers:
+  arguments as a JSON string or an object, flat call entries, legacy
+  `function_call`, and null content on tool-call responses.
+- Offline mock now calls the expected tool with schema-shaped
+  arguments (and stays silent for `expect_no_tool`), so
+  `examples/tool-suite.json` runs green with no API key.
+- Strict validation for the new fields: duplicate tool names,
+  `expect_tool` outside the declared tools, contradictory
+  `expect_no_tool` + `expect_tool`, and typo'd keys are config errors.
+
+### Changed
+- Callers now receive `(prompt, case)`; one-argument callers from
+  earlier versions keep working.
+- Consistency for tool cases compares the normalized tool calls, not
+  the (usually empty) text.
+
 ## 0.2.0
 
 Reliability hardening release, driven by the failures developers

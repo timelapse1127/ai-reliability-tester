@@ -40,6 +40,45 @@
       }
     },
     {
+      "id": "weather-tool",
+      "prompt": "What is the weather in Jakarta tomorrow?",
+      "repeat": 3,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the weather forecast for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "expect_tool": "get_weather",
+      "tool_args_schema": {
+        "required": [
+          "city"
+        ],
+        "properties": {
+          "city": {
+            "type": "string",
+            "enum": [
+              "Jakarta"
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "no-apology",
       "prompt": "Explain what an API is in one short sentence.",
       "repeat": 2,

@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ai_reliability_tester.cli import (  # noqa: E402
     ConfigError,
     check_response,
+    check_tool_calls,
     compare_baseline,
     consistency,
     http_caller,
@@ -427,6 +428,224 @@ class CliGateTests(unittest.TestCase):
                 main(["run", suite, "--mock", "--retries", "-1"]), 2)
             self.assertEqual(
                 main(["run", suite, "--mock", "--price-input", "-1"]), 2)
+
+
+WEATHER = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Weather for a city.",
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string"}},
+                       "required": ["city"]},
+    },
+}
+SEARCH = {
+    "type": "function",
+    "function": {"name": "search_web", "parameters": {"type": "object"}},
+}
+TOOL_CASE = {
+    "id": "weather", "prompt": "Weather in Jakarta?", "repeat": 2,
+    "tools": [WEATHER, SEARCH], "expect_tool": "get_weather",
+    "tool_args_schema": {
+        "required": ["city"],
+        "properties": {"city": {"type": "string", "enum": ["Jakarta"]}},
+    },
+}
+
+
+def tool_result(name="get_weather", arguments='{"city": "Jakarta"}',
+                finish_reason="tool_calls", text=""):
+    calls = [] if name is None else [{"name": name, "arguments": arguments}]
+    return {"text": text, "tool_calls": calls, "latency_ms": 1,
+            "error": None, "finish_reason": finish_reason}
+
+
+class ToolCallCheckTests(unittest.TestCase):
+    def test_valid_call_passes_and_empty_text_is_fine(self):
+        self.assertEqual(check_response(TOOL_CASE, tool_result()), [])
+
+    def test_arguments_as_object_pass(self):
+        result = tool_result(arguments={"city": "Jakarta"})
+        self.assertEqual(check_tool_calls(TOOL_CASE, result), [])
+
+    def test_no_call_named(self):
+        failures = check_tool_calls(
+            TOOL_CASE, tool_result(name=None, text="It is sunny.",
+                                   finish_reason="stop"))
+        self.assertTrue(any("no-call" in f for f in failures))
+
+    def test_wrong_tool_named(self):
+        failures = check_tool_calls(TOOL_CASE, tool_result(name="search_web"))
+        self.assertTrue(any("wrong-tool" in f for f in failures))
+
+    def test_hallucinated_tool_named(self):
+        failures = check_tool_calls(TOOL_CASE, tool_result(name="get_forecast"))
+        self.assertTrue(any("hallucinated-tool" in f for f in failures))
+
+    def test_bad_json_arguments_named(self):
+        failures = check_tool_calls(
+            TOOL_CASE, tool_result(arguments='{"city": '))
+        self.assertTrue(any("bad-args" in f and "not valid JSON" in f
+                            for f in failures))
+
+    def test_schema_violating_arguments_named(self):
+        failures = check_tool_calls(
+            TOOL_CASE, tool_result(arguments='{"city": "Bandung"}'))
+        self.assertTrue(any("bad-args" in f and "not in enum" in f
+                            for f in failures))
+        failures = check_tool_calls(TOOL_CASE, tool_result(arguments="{}"))
+        self.assertTrue(any("missing required key 'city'" in f
+                            for f in failures))
+
+    def test_expect_no_tool_pass_and_over_trigger(self):
+        case = {"tools": [WEATHER], "expect_no_tool": True}
+        plain = {"text": "hello", "tool_calls": [], "latency_ms": 1,
+                 "error": None, "finish_reason": "stop"}
+        self.assertEqual(check_tool_calls(case, plain), [])
+        failures = check_tool_calls(case, tool_result())
+        self.assertTrue(any("over-trigger" in f for f in failures))
+
+    def test_wrong_finish_reason_named(self):
+        failures = check_tool_calls(
+            TOOL_CASE, tool_result(finish_reason="stop"))
+        self.assertTrue(any("wrong-finish-reason" in f for f in failures))
+
+    def test_tools_without_expectation_still_flag_hallucination(self):
+        case = {"tools": [WEATHER]}
+        self.assertEqual(check_tool_calls(case, tool_result()), [])
+        failures = check_tool_calls(case, tool_result(name="nope"))
+        self.assertTrue(any("hallucinated-tool" in f for f in failures))
+
+
+class ToolConfigTests(unittest.TestCase):
+    load = ConfigHardeningTests.load
+    assert_bad = ConfigHardeningTests.assert_bad
+    def test_expect_tool_requires_declared_tools(self):
+        self.assert_bad({"prompt": "q", "expect_tool": "get_weather"},
+                        '"expect_tool" requires "tools"')
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER], "expect_tool": "search_web"},
+            "is not one of the declared tools")
+
+    def test_tool_shape_validated(self):
+        self.assert_bad({"prompt": "q", "tools": []}, '"tools"')
+        self.assert_bad({"prompt": "q", "tools": [{"type": "function"}]},
+                        '"function" object')
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER, WEATHER]},
+            'duplicate tool name "get_weather"')
+        bad = json.loads(json.dumps(WEATHER))
+        bad["function"]["paramters"] = {}
+        self.assert_bad({"prompt": "q", "tools": [bad]}, "paramters")
+
+    def test_expect_no_tool_rules(self):
+        self.assert_bad({"prompt": "q", "expect_no_tool": True},
+                        '"expect_no_tool" requires "tools"')
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER], "expect_no_tool": True,
+             "expect_tool": "get_weather"}, "contradict")
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER], "expect_no_tool": "yes"},
+            '"expect_no_tool" must be true or false')
+
+    def test_tool_args_schema_rules(self):
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER],
+             "tool_args_schema": {"required": ["city"]}},
+            '"tool_args_schema" requires "expect_tool"')
+        self.assert_bad(
+            {"prompt": "q", "tools": [WEATHER],
+             "expect_tool": "get_weather",
+             "tool_args_schema": {"properties": {"city": {"type": "date"}}}},
+            "tool_args_schema property")
+
+
+def tool_body(name="get_weather", arguments='{"city": "Jakarta"}',
+              content=None):
+    return {
+        "choices": [{
+            "message": {
+                "content": content,
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                  "total_tokens": 15},
+    }
+
+
+class ToolHttpAndMockTests(unittest.TestCase):
+    def test_http_sends_tools_and_parses_calls(self):
+        sent = {}
+
+        def opener(request, timeout=None):
+            sent.update(json.loads(request.data.decode("utf-8")))
+            return FakeResponse(tool_body())
+
+        caller = http_caller("https://example.test/v1", "m", "key",
+                             0.0, 5, opener=opener)
+        result = caller("Weather?", TOOL_CASE)
+        self.assertEqual(sent["tools"], TOOL_CASE["tools"])
+        self.assertEqual(result["tool_calls"],
+                         [{"name": "get_weather",
+                           "arguments": '{"city": "Jakarta"}'}])
+        self.assertEqual(check_response(TOOL_CASE, result), [])
+
+    def test_http_parses_object_arguments_and_legacy_function_call(self):
+        body = tool_body(arguments={"city": "Jakarta"})
+        sleeps = []
+        caller = HttpCallerTests().make_caller([body], sleeps)
+        result = caller("Weather?", TOOL_CASE)
+        self.assertEqual(result["tool_calls"][0]["arguments"],
+                         {"city": "Jakarta"})
+        legacy = {"choices": [{"message": {
+            "content": None,
+            "function_call": {"name": "get_weather",
+                              "arguments": '{"city": "Jakarta"}'}},
+            "finish_reason": "function_call"}],
+            "usage": None}
+        caller = HttpCallerTests().make_caller([legacy], sleeps)
+        result = caller("Weather?", TOOL_CASE)
+        self.assertEqual(result["tool_calls"][0]["name"], "get_weather")
+
+    def test_mock_calls_expected_tool_and_respects_no_tool(self):
+        result = mock_caller("Weather in Jakarta?", TOOL_CASE)
+        self.assertEqual(result["finish_reason"], "tool_calls")
+        self.assertEqual(check_response(TOOL_CASE, result), [])
+        quiet = mock_caller("Say hello.",
+                            {"tools": [WEATHER], "expect_no_tool": True})
+        self.assertEqual(quiet["tool_calls"], [])
+        self.assertTrue(quiet["text"])
+
+    def test_run_suite_tool_metrics_and_markdown(self):
+        results = iter([tool_result(), tool_result(name="search_web")])
+
+        def caller(prompt, case=None):
+            return {**next(results), "usage": None, "retries": 0}
+
+        suite = {"name": "t", "cases": [dict(TOOL_CASE)]}
+        report = run_suite(suite, caller, model="m")
+        self.assertEqual(report["tool_call_pass_rate"], 0.5)
+        self.assertEqual(report["tool_failure_counts"], {"wrong-tool": 1})
+        case = report["cases"][0]
+        self.assertEqual(case["tool_call_pass_rate"], 0.5)
+        markdown = render_markdown(report)
+        self.assertIn("Tool-call pass rate: 50% overall", markdown)
+        self.assertIn("wrong-tool x1", markdown)
+        json.dumps(report)  # report stays JSON-serializable
+
+    def test_tool_example_suite_runs_green_on_mock(self):
+        example = (Path(__file__).resolve().parents[1]
+                   / "examples" / "tool-suite.json")
+        suite = load_suite(example)
+        report = run_suite(suite, mock_caller, model="mock")
+        self.assertEqual(report["overall_score"], 100.0)
+        self.assertEqual(report["tool_call_pass_rate"], 1.0)
 
 
 if __name__ == "__main__":
