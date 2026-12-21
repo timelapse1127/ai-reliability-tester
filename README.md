@@ -222,8 +222,10 @@ and `app` for other 4xx (auth, unknown model, bad request — your
 configuration, not the model).
 
 Network/timeout/app terminations still lower the completion rate
-and appear in the report, but they never dent the success or pass
-rate. Baseline comparison tracks TTFT p95 and completion deltas,
+and appear in the report. Those attempts are excluded from the
+success/pass denominators rather than counted as successes — and
+if every attempt of a case is cut that way, the case scores 0:
+no evidence the model works is not a perfect score. Baseline comparison tracks TTFT p95 and completion deltas,
 and a completion drop over 10 points fails the regression gate —
 that is how a provider silently degrading streaming gets caught.
 

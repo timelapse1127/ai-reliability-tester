@@ -17,12 +17,25 @@ dies halfway is not always the model's fault.
 - Termination taxonomy with fault attribution: `provider` (error
   chunk, unexpected termination) and `stalled` count against the
   model; `network`, `timeout`, and `app` (unparseable/non-SSE body)
-  are reported as events and never dent success/pass rates.
+  are reported as events, excluded from success/pass denominators
+  (a case whose every attempt is cut scores 0, never a free pass).
 - Baseline comparison includes TTFT p95 and completion-rate deltas;
   a completion drop over 10 points fails the regression gate.
 - Tolerant SSE parsing (comments, event/id fields, multi-line data,
   CRLF), streamed tool-call fragment assembly, usage from the final
   chunk, offline mock streaming, `examples/stream-suite.json`.
+
+### Fixed (pre-release adversarial audit)
+- Keepalive pings no longer defeat the overall stream timeout;
+  a finish_reason ends the stream even if the provider holds the
+  connection open; ping-only clean EOF is `provider`, not `app`;
+  BOM no longer eats the first chunk; HTTP 4xx (non-429) stream
+  errors are `app`, not model-blamed; TTFT excludes retry backoff.
+- NaN/Inf rejected in suite, baseline, schema bounds, and CLI
+  flags (they silently bypassed every gate); invalid UTF-8 and
+  mid-read connection deaths are attempt errors, not tracebacks;
+  negative usage cannot make negative cost; inter-token summary
+  weights by content gaps; content_filter fails checks.
 
 ## 0.3.0
 

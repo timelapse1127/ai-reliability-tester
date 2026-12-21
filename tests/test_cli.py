@@ -944,5 +944,122 @@ class StreamConfigAndMockTests(unittest.TestCase):
         self.assertEqual(report["stream"]["completion_rate"], 1.0)
 
 
+
+class AuditRegressionTests(unittest.TestCase):
+    """Bugs proven by the 21 Dec 2026 adversarial audit."""
+
+    def test_all_stream_events_score_zero_not_perfect(self):
+        suite = {"name": "t", "cases": [
+            {"id": "s", "prompt": "q", "repeat": 3, "stream": True,
+             "contains": ["Jakarta"]}]}
+        def caller(prompt, case=None):
+            return {"text": "", "tool_calls": [], "latency_ms": 10,
+                    "usage": None, "error": "HTTP 401 bad key",
+                    "finish_reason": None, "retries": 0,
+                    "stream": {"ttft_ms": None, "first_visible_ms": None,
+                               "inter_token_avg_ms": None,
+                               "inter_token_min_ms": None, "chunks": 0,
+                               "completed": False, "termination": "app",
+                               "partial": False, "detail": "HTTP 401"}}
+        report = run_suite(suite, caller, "m")
+        self.assertEqual(report["overall_score"], 0.0)
+        self.assertEqual(report["cases"][0]["stream"]["completion_rate"], 0.0)
+
+    def test_nan_and_inf_rejected_everywhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite_path = Path(tmp) / "suite.json"
+            suite_path.write_text(
+                '{"cases": [{"prompt": "q", "max_latency_ms": NaN}]}')
+            with self.assertRaises(ConfigError):
+                load_suite(suite_path)
+            base_path = Path(tmp) / "base.json"
+            base_path.write_text('{"overall_score": NaN, "cases": []}')
+            with self.assertRaises(ConfigError):
+                load_baseline(base_path)
+        self.assertEqual(main(["run", "examples/suite.json", "--mock",
+                               "--min-score", "nan"]), 2)
+        self.assertEqual(main(["run", "examples/suite.json",
+                               "--base-url", "notaurl"]), 2)
+
+    def test_bad_utf8_body_is_attempt_error_not_crash(self):
+        class Bad:
+            def read(self):
+                return b"\xff\xfe{}"
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        caller = http_caller("https://x.test/v1", "m", "k", 0.0, 5,
+                             retries=0,
+                             opener=lambda req, timeout=None: Bad())
+        result = caller("q")
+        self.assertIsNotNone(result["error"])
+
+    def test_finish_reason_ends_stream_despite_trailing_pings(self):
+        lines = [sse_chunk({"content": "Jakarta"}, finish="stop")] + \
+            [b": ping\n"] * 50
+        result, _ = stream_caller(lines, step=0.1, timeout=1.0)
+        self.assertEqual(result["stream"]["termination"], "complete")
+        self.assertEqual(result["text"], "Jakarta")
+
+    def test_ping_only_clean_eof_is_provider(self):
+        result, _ = stream_caller([b": ping\n", b": ping\n"])
+        self.assertEqual(result["stream"]["termination"], "provider")
+
+    def test_bom_does_not_eat_first_chunk(self):
+        lines = [b"\xef\xbb\xbf" + sse_chunk({"content": "Jakarta"}),
+                 b"data: [DONE]\n\n"]
+        result, _ = stream_caller(lines)
+        self.assertEqual(result["text"], "Jakarta")
+        self.assertEqual(result["stream"]["termination"], "complete")
+
+    def test_negative_usage_cannot_make_negative_cost(self):
+        suite = {"name": "t", "cases": [{"id": "c", "prompt": "q"}]}
+        def caller(prompt, case=None):
+            return {"text": "ok", "latency_ms": 1, "error": None,
+                    "usage": {"prompt_tokens": -2000000,
+                              "completion_tokens": 100.0}}
+        report = run_suite(suite, caller, "m", price_input=10.0,
+                           price_output=10.0)
+        self.assertEqual(report["prompt_tokens"], 0)
+        self.assertEqual(report["completion_tokens"], 100)
+        self.assertGreaterEqual(report["estimated_cost_usd"], 0)
+
+    def test_tools_parameters_shape_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "suite.json"
+            path.write_text(json.dumps({"cases": [{
+                "prompt": "q",
+                "tools": [{"type": "function", "function": {
+                    "name": "f",
+                    "parameters": {"properties": [],
+                                   "required": "city"}}}]}]}))
+            with self.assertRaises(ConfigError):
+                load_suite(path)
+
+    def test_inter_token_summary_weights_content_gaps(self):
+        attempts = [
+            {"stream": {"ttft_ms": 1, "first_visible_ms": 1,
+                        "inter_token_avg_ms": 100.0,
+                        "inter_token_min_ms": 100.0, "chunks": 101,
+                        "content_chunks": 2, "completed": True,
+                        "termination": "complete", "partial": False}},
+            {"stream": {"ttft_ms": 1, "first_visible_ms": 1,
+                        "inter_token_avg_ms": 0.0,
+                        "inter_token_min_ms": 0.0, "chunks": 2,
+                        "content_chunks": 2, "completed": True,
+                        "termination": "complete", "partial": False}},
+        ]
+        self.assertEqual(stream_summary(attempts)["inter_token_avg_ms"], 50.0)
+
+    def test_content_filter_fails_and_enum_bool_strict(self):
+        result = {"text": "Jakarta", "error": None, "latency_ms": 1,
+                  "finish_reason": "content_filter", "tool_calls": []}
+        self.assertTrue(check_response({"contains": ["Jakarta"]}, result))
+        schema = {"properties": {"n": {"enum": [1]}}}
+        self.assertTrue(validate_json_schema({"n": True}, schema))
+        self.assertEqual(validate_json_schema({"n": 1}, schema), [])
+
+
 if __name__ == "__main__":
     unittest.main()
