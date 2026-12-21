@@ -17,11 +17,6 @@ repeatedly and scores what developers actually need before shipping:
   that break agents: no call, wrong tool, hallucinated tool name,
   arguments that don't parse or don't match your schema, and
   over-triggering on questions that needed no tool at all.
-- **Streaming reliability** — TTFT p50/p95/p99 (p99 flagged when the
-  sample is too small to trust), first *visible* output vs first
-  token, inter-token latency, completion rate, and a termination
-  taxonomy that blames the model only for provider errors and
-  stalls — never for your network.
 - **Consistency** — ask the same thing 5 times; do you get the same answer,
   or five different personalities?
 - **Latency tail** — p50 and p95 per case, not just the average that
@@ -49,7 +44,7 @@ airt run suite.json --mock
 
 **Overall score: 100.0/100 (grade A)**
 
-Tokens: 183 (prompt 135, completion 48) · Estimated cost: $0.000000 · Retries: 0
+Tokens: 144 (prompt 99, completion 45) · Estimated cost: $0.000000 · Retries: 0
 
 | Case | Score | Pass | Success | Consistency | p50 | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -126,9 +121,6 @@ Exit codes: `0` score ≥ `--min-score`, `1` below it (CI gate), `2` config erro
 | `expect_tool` | The tool the model must call (must be one of `tools`) |
 | `tool_args_schema` | Lite schema (same shape as `json_schema`) for the expected tool's arguments |
 | `expect_no_tool` | `true` when the right answer is plain text; measures over-triggering |
-| `stream` | `true` to use SSE streaming and measure TTFT/completion |
-| `max_ttft_ms` | Budget for first visible output (requires `stream`) |
-| `stall_timeout_ms` | No-bytes gap that counts as a stalled stream (default 10000) |
 
 Suite files are validated strictly: unknown keys (typos), duplicate case
 ids, invalid regexes, and wrong field types are config errors with a
@@ -176,62 +168,6 @@ are tolerated: arguments as a JSON string or an object, legacy
 
 Try it offline: `airt run examples/tool-suite.json --mock` (the mock
 calls the expected tool with schema-shaped arguments).
-
-## Streaming reliability
-
-Set `"stream": true` on a case and `airt` consumes the SSE stream,
-measuring what users actually feel:
-
-```json
-{
-  "id": "streaming-capital",
-  "prompt": "What is the capital of Indonesia?",
-  "repeat": 5,
-  "contains": ["Jakarta"],
-  "stream": true,
-  "max_ttft_ms": 5000,
-  "stall_timeout_ms": 10000
-}
-```
-
-Per case and per run you get TTFT p50/p95/p99 (p99 is flagged
-unreliable below 20 samples — with a handful of repeats it is
-noise), first-visible-output p50/p95 (reasoning tokens and leading
-whitespace are not "visible"), inter-token latency average and
-minimum (measured between content chunks — providers may batch
-several tokens per chunk, so treat it as inter-chunk latency),
-stream completion rate, and partial-response counts.
-
-Every stream that does not finish cleanly is classified, because
-*why* it died decides whose fault it is:
-
-| Termination | Meaning | Counts against the model? |
-| --- | --- | --- |
-| `complete` | `[DONE]` or a finish reason arrived | — |
-| `provider` | Error chunk, or stream ended with neither (unexpected termination) | yes |
-| `stalled` | No bytes for `stall_timeout_ms` | yes |
-| `network` | Connection died mid-stream | no |
-| `timeout` | Your overall `--timeout` budget ran out | no |
-| `app` | Body was not parseable SSE | no |
-
-The provider/network line is drawn at how the connection ended:
-a clean close with neither `[DONE]` nor a finish reason is the
-provider ending the stream early (`provider`); a connection that
-dies abruptly mid-stream (reset, incomplete read) is `network`.
-An HTTP error before streaming starts is `provider` for 429/5xx
-and `app` for other 4xx (auth, unknown model, bad request — your
-configuration, not the model).
-
-Network/timeout/app terminations still lower the completion rate
-and appear in the report. Those attempts are excluded from the
-success/pass denominators rather than counted as successes — and
-if every attempt of a case is cut that way, the case scores 0:
-no evidence the model works is not a perfect score. Baseline comparison tracks TTFT p95 and completion deltas,
-and a completion drop over 10 points fails the regression gate —
-that is how a provider silently degrading streaming gets caught.
-
-Try it offline: `airt run examples/stream-suite.json --mock` (the
-mock emits deterministic synthetic stream timings).
 
 ## Gates: cost, baseline, model comparison
 

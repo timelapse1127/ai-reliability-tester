@@ -3,11 +3,9 @@
 Run the same prompts against an OpenAI-compatible chat endpoint several
 times and measure what developers actually care about before shipping:
 does it answer, does it obey format/content checks, does it call the
-right tools with valid arguments, does its stream start fast and
-finish cleanly (TTFT, inter-token latency, completion), how
-consistent is it, how slow is the tail (p50/p95), what does it cost,
-and did it regress versus a baseline?  Standard library only -- no
-dependencies to install.
+right tools with valid arguments, how consistent is it, how slow is
+the tail (p50/p95), what does it cost, and did it regress versus a
+baseline?  Standard library only -- no dependencies to install.
 """
 
 from __future__ import annotations
@@ -33,7 +31,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-__version__ = "0.4.0"
+__version__ = "0.3.1"
 
 # A caller receives (prompt, case); one-argument callers (prompt only)
 # from earlier versions are still accepted by run_suite.
@@ -91,14 +89,6 @@ EXAMPLE_SUITE: dict[str, Any] = {
             },
         },
         {
-            "id": "streaming-capital",
-            "prompt": "What is the capital of Indonesia? Answer with the city name only.",
-            "repeat": 3,
-            "contains": ["Jakarta"],
-            "stream": True,
-            "max_ttft_ms": 5000,
-        },
-        {
             "id": "no-apology",
             "prompt": "Explain what an API is in one short sentence.",
             "repeat": 2,
@@ -117,16 +107,7 @@ CASE_KEYS = {
     "id", "prompt", "repeat", "contains", "not_contains", "regex",
     "expect_json", "expect_consistency", "max_latency_ms", "json_schema",
     "tools", "expect_tool", "tool_args_schema", "expect_no_tool",
-    "stream", "max_ttft_ms", "stall_timeout_ms",
 }
-# Stream termination taxonomy. Only provider and stalled count
-# against the model; network/timeout/app are reported separately so
-# a flaky connection never masquerades as a model failure.
-STREAM_TERMINATIONS = ("complete", "provider", "stalled", "network", "timeout", "app")
-STREAM_MODEL_BLAMED = ("provider", "stalled")
-# Below this many TTFT samples p99 is noise; reports flag it.
-P99_MIN_SAMPLES = 20
-DEFAULT_STALL_TIMEOUT_MS = 10000
 TOOL_KEYS = {"type", "function"}
 FUNCTION_KEYS = {"name", "description", "parameters", "strict"}
 # Failure taxonomy for tool calls; the prefix of each failure reason
@@ -348,19 +329,6 @@ def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
             raise ConfigError(f'{where}: "max_latency_ms" must be a non-negative number')
     if "json_schema" in case:
         _validate_schema(case["json_schema"], where)
-    if "stream" in case and not isinstance(case["stream"], bool):
-        raise ConfigError(f'{where}: "stream" must be true or false')
-    for field in ("max_ttft_ms", "stall_timeout_ms"):
-        if field in case:
-            if not case.get("stream"):
-                raise ConfigError(
-                    f'{where}: "{field}" requires "stream": true'
-                )
-            value = case[field]
-            if not _is_number(value) or value <= 0 or value > 600_000:
-                raise ConfigError(
-                    f'{where}: "{field}" must be a positive number <= 600000'
-                )
     _validate_tools(case, where)
 
 
@@ -501,26 +469,9 @@ def mock_caller(
     completion_tokens = len(text.split()) + sum(
         len(str(call["arguments"]).split()) for call in tool_calls
     )
-    stream_metrics = None
-    if (case or {}).get("stream"):
-        # Deterministic synthetic timings so streaming reports and
-        # gates can be exercised offline; not a measurement.
-        chunks = max(1, len(text.split()) or len(tool_calls))
-        stream_metrics = {
-            "ttft_ms": 12.0,
-            "first_visible_ms": 12.0 if text.strip() else None,
-            "inter_token_avg_ms": 3.0 if chunks > 1 else None,
-            "inter_token_min_ms": 2.0 if chunks > 1 else None,
-            "chunks": chunks,
-            "completed": True,
-            "termination": "complete",
-            "partial": False,
-            "detail": None,
-        }
     return {
         "text": text,
         "tool_calls": tool_calls,
-        "stream": stream_metrics,
         "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -585,159 +536,6 @@ def _http_error_message(exc: urllib.error.HTTPError, timeout: float = 5) -> str:
         _watchdog.cancel()
     suffix = f": {message}" if message else ""
     return f"HTTP {exc.code}{suffix}"
-
-
-def iter_sse_data(lines: Any) -> Any:
-    """Yield SSE ``data:`` payloads from an iterable of lines.
-
-    Tolerant by design: comments (``:``), ``event:``/``id:``/``retry:``
-    fields and unknown fields are ignored, multi-line data is joined
-    with newlines, CRLF and a missing trailing blank line are fine.
-    """
-    data_lines: list[str] = []
-    for raw in lines:
-        line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-        line = line.lstrip("\ufeff").rstrip("\r\n")
-        if not line:
-            if data_lines:
-                yield "\n".join(data_lines)
-                data_lines = []
-            continue
-        if line.startswith(":"):
-            continue
-        field, _, value = line.partition(":")
-        if value.startswith(" "):
-            value = value[1:]
-        if field == "data":
-            data_lines.append(value)
-    if data_lines:
-        yield "\n".join(data_lines)
-
-
-class _StreamCollector:
-    """Accumulates one streamed chat completion and its timings.
-
-    First token = first delta carrying anything (content, reasoning,
-    or a tool call). First *visible* output = first non-whitespace
-    content, which is what a user actually sees; reasoning and
-    leading whitespace do not count.
-    """
-
-    def __init__(self, start: float) -> None:
-        self.start = start
-        self.text_parts: list[str] = []
-        self.tool_fragments: dict[int, dict[str, str]] = {}
-        self.finish_reason: str | None = None
-        self.usage: Any = None
-        self.chunks = 0
-        self.parse_errors = 0
-        self.provider_error: str | None = None
-        self.done = False
-        self.ttft_ms: float | None = None
-        self.first_visible_ms: float | None = None
-        self._content_times: list[float] = []
-
-    def _mark_token(self, now: float, visible: bool) -> None:
-        elapsed = round((now - self.start) * 1000, 2)
-        if self.ttft_ms is None:
-            self.ttft_ms = elapsed
-        if visible and self.first_visible_ms is None:
-            self.first_visible_ms = elapsed
-
-    def feed(self, data: str, now: float) -> None:
-        if data.strip() == "[DONE]":
-            self.done = True
-            return
-        try:
-            chunk = json.loads(data)
-        except (json.JSONDecodeError, RecursionError, ValueError):
-            self.parse_errors += 1
-            return
-        if not isinstance(chunk, dict):
-            self.parse_errors += 1
-            return
-        self.chunks += 1
-        error = chunk.get("error")
-        if error:
-            if isinstance(error, dict):
-                self.provider_error = str(error.get("message") or error)
-            else:
-                self.provider_error = str(error)
-            return
-        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-            self.usage = chunk["usage"]
-        choices = chunk.get("choices")
-        if not isinstance(choices, list) or not choices:
-            return
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        if choice.get("finish_reason"):
-            self.finish_reason = choice["finish_reason"]
-        delta = choice.get("delta") or choice.get("message") or {}
-        if not isinstance(delta, dict):
-            return
-        content = _extract_text(delta.get("content"))
-        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-        if content:
-            self.text_parts.append(content)
-            self._content_times.append(now)
-            self._mark_token(now, visible=bool(content.strip()))
-        elif reasoning:
-            self._mark_token(now, visible=False)
-        raw_calls = delta.get("tool_calls")
-        if isinstance(raw_calls, list) and raw_calls:
-            self._mark_token(now, visible=False)
-            for position, entry in enumerate(raw_calls):
-                if not isinstance(entry, dict):
-                    continue
-                index = entry.get("index", position)
-                if not isinstance(index, int) or isinstance(index, bool):
-                    index = position
-                fragment = self.tool_fragments.setdefault(
-                    index, {"name": "", "arguments": ""}
-                )
-                function = entry.get("function") or {}
-                if isinstance(function, dict):
-                    if isinstance(function.get("name"), str):
-                        fragment["name"] += function["name"]
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        fragment["arguments"] += arguments
-                    elif isinstance(arguments, dict):
-                        fragment["arguments"] += json.dumps(arguments)
-                if isinstance(entry.get("name"), str):
-                    fragment["name"] += entry["name"]
-
-    @property
-    def text(self) -> str:
-        return "".join(self.text_parts)
-
-    @property
-    def tool_calls(self) -> list[dict[str, Any]]:
-        return [
-            {"name": self.tool_fragments[i]["name"] or None,
-             "arguments": self.tool_fragments[i]["arguments"]}
-            for i in sorted(self.tool_fragments)
-        ]
-
-    def metrics(self, termination: str, detail: str | None) -> dict[str, Any]:
-        gaps = [
-            round((b - a) * 1000, 2)
-            for a, b in zip(self._content_times, self._content_times[1:])
-        ]
-        completed = termination == "complete"
-        return {
-            "ttft_ms": self.ttft_ms,
-            "first_visible_ms": self.first_visible_ms,
-            "inter_token_avg_ms": round(statistics.fmean(gaps), 2) if gaps else None,
-            "inter_token_min_ms": min(gaps) if gaps else None,
-            "chunks": self.chunks,
-            "content_chunks": len(self._content_times),
-            "parse_errors": self.parse_errors,
-            "completed": completed,
-            "termination": termination,
-            "partial": bool(self.text.strip()) and not completed,
-            "detail": detail,
-        }
 
 
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -977,17 +775,12 @@ def http_caller(
     retry_base_delay: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
     opener: Callable[..., Any] = _default_opener,
-    clock: Callable[[], float] = time.perf_counter,
 ) -> Caller:
     """Caller for an OpenAI-compatible endpoint.
 
     HTTP 429 and 5xx are retried with exponential backoff plus jitter;
     the retry count is reported per attempt so rate limiting is visible
-    in the score instead of silently absorbed.  Cases with
-    ``"stream": true`` use SSE streaming and report TTFT, first
-    visible output, inter-token latency, completion, and a named
-    termination category (provider/stalled count against the model;
-    network/timeout/app do not).  ``sleep``, ``opener`` and ``clock``
+    in the score instead of silently absorbed.  ``sleep`` and ``opener``
     are injectable for tests.
     """
     url = base_url.rstrip("/") + "/chat/completions"
@@ -1008,12 +801,8 @@ def http_caller(
         tools = (case or {}).get("tools")
         if tools:
             body_payload["tools"] = tools
-        streaming = bool((case or {}).get("stream"))
-        if streaming:
-            body_payload["stream"] = True
-            body_payload["stream_options"] = {"include_usage": True}
         payload = json.dumps(body_payload).encode("utf-8")
-        start = clock()
+        start = time.perf_counter()
         attempt = 0
         while True:
             request = urllib.request.Request(
@@ -1025,23 +814,10 @@ def http_caller(
                 },
                 method="POST",
             )
-            attempt_start = clock()
-            stall_ms = (case or {}).get(
-                "stall_timeout_ms", DEFAULT_STALL_TIMEOUT_MS
-            )
-            # For streams the socket timeout is the stall limit, so a
-            # silent provider surfaces as a stall instead of hanging
-            # until the overall timeout.
-            socket_timeout = timeout
             try:
-                with opener(request, timeout=socket_timeout) as response:
-                    if streaming:
-                        return _scrub_result(_consume_stream(
-                            response, start, timeout, stall_ms, clock, attempt,
-                            ttft_start=attempt_start, scrub=scrub,
-                        ), scrub)
+                with opener(request, timeout=timeout) as response:
                     body = json.loads(
-                        _read_body(response, start + timeout, clock)
+                        _read_body(response, start + timeout, time.perf_counter)
                         .decode("utf-8")
                     )
                 break
@@ -1063,49 +839,23 @@ def http_caller(
                     sleep(delay)
                     attempt += 1
                     continue
-                message = _http_error_message(exc, timeout)
-                result = _error_result(start, scrub(message), attempt, clock)
-                if streaming:
-                    collector = _StreamCollector(start)
-                    # 429/5xx are the provider's side; other 4xx
-                    # (auth, unknown model, bad request) are the
-                    # caller's configuration, not the model.
-                    category = (
-                        "provider"
-                        if exc.code == 429 or exc.code >= 500
-                        else "app"
-                    )
-                    result["stream"] = collector.metrics(category, scrub(message))
-                return _scrub_result(result, scrub)
+                return _scrub_result(_error_result(start, scrub(_http_error_message(exc, timeout)), attempt), scrub)
             except (
                 urllib.error.URLError, TimeoutError, json.JSONDecodeError,
                 UnicodeDecodeError, OSError, http.client.HTTPException,
                 ValueError, RecursionError,
             ) as exc:
-                result = _error_result(start, scrub(str(exc)), attempt, clock)
-                if streaming:
-                    collector = _StreamCollector(start)
-                    category = (
-                        "timeout" if isinstance(exc, TimeoutError) else "network"
-                    )
-                    result["stream"] = collector.metrics(category, scrub(str(exc)))
-                return _scrub_result(result, scrub)
-        return _scrub_result(_success_result(start, body, attempt, clock), scrub)
+                return _scrub_result(_error_result(start, scrub(str(exc)), attempt), scrub)
+        return _scrub_result(_success_result(start, body, attempt), scrub)
 
     return call
 
 
-def _error_result(
-    start: float,
-    message: str,
-    retries: int,
-    clock: Callable[[], float] = time.perf_counter,
-) -> dict[str, Any]:
+def _error_result(start: float, message: str, retries: int) -> dict[str, Any]:
     return {
         "text": "",
         "tool_calls": [],
-        "stream": None,
-        "latency_ms": round((clock() - start) * 1000, 2),
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
         "usage": None,
         "error": message,
         "finish_reason": None,
@@ -1149,22 +899,15 @@ def _extract_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
     return calls
 
 
-def _success_result(
-    start: float,
-    body: Any,
-    retries: int,
-    clock: Callable[[], float] = time.perf_counter,
-) -> dict[str, Any]:
-    latency = round((clock() - start) * 1000, 2)
+def _success_result(start: float, body: Any, retries: int) -> dict[str, Any]:
+    latency = round((time.perf_counter() - start) * 1000, 2)
     if not isinstance(body, dict):
-        return _error_result(
-            start, "unexpected response shape (not an object)", retries, clock
-        )
+        return _error_result(start, "unexpected response shape (not an object)", retries)
     if isinstance(body.get("error"), (dict, str)) and not body.get("choices"):
         err = body["error"]
         message = err.get("message") if isinstance(err, dict) else err
         return _error_result(
-            start, f"provider error: {message}", retries, clock
+            start, f"provider error: {message}", retries
         )
     try:
         choice = body["choices"][0]
@@ -1178,7 +921,6 @@ def _success_result(
         return {
             "text": "",
             "tool_calls": [],
-            "stream": None,
             "latency_ms": latency,
             "usage": body.get("usage"),
             "error": "unexpected response shape (no choices[0].message)",
@@ -1188,7 +930,6 @@ def _success_result(
     return {
         "text": text,
         "tool_calls": tool_calls,
-        "stream": None,
         "latency_ms": latency,
         "usage": body.get("usage"),
         "error": None,
@@ -1196,289 +937,6 @@ def _success_result(
         "retries": retries,
     }
 
-
-def _consume_stream(
-    response: Any,
-    start: float,
-    timeout: float,
-    stall_ms: float,
-    clock: Callable[[], float],
-    retries: int,
-    ttft_start: float | None = None,
-    scrub: Callable[[str], str] = lambda text: text,
-) -> dict[str, Any]:
-    """Read one SSE response, classifying how it ended.
-
-    complete: [DONE] or a finish_reason arrived (then a short grace
-    window collects the trailing usage chunk OpenAI sends after
-    finish). provider: an error chunk, or the stream ended with
-    neither. stalled: no bytes for stall_ms. timeout: overall
-    budget spent. network: connection died. app: not parseable SSE.
-    Deadlines are enforced per byte-chunk, so a drip without
-    newlines cannot hang past the overall timeout or stall limit.
-    """
-    _watchdog = _socket_watchdog(response, start + timeout - clock())
-    collector = _StreamCollector(start if ttft_start is None else ttft_start)
-    termination: str | None = None
-    detail: str | None = None
-    last_byte_at = clock()
-    content_lines = 0
-    data_events = 0
-    total_bytes = 0
-    wire_bytes = 0
-    grace_deadline: float | None = None
-
-    headers = getattr(response, "headers", None)
-    encoding = (headers.get("Content-Encoding", "") or "") if headers else ""
-    declared_length = None
-    if headers is not None and "chunked" not in (
-        headers.get("Transfer-Encoding", "") or ""
-    ).lower():
-        try:
-            declared_length = int(headers.get("Content-Length"))
-        except (TypeError, ValueError):
-            declared_length = None
-    decompressor = (
-        zlib.decompressobj(wbits=31) if "gzip" in encoding.lower() else None
-    )
-
-    def _set_socket_timeout(seconds: float) -> None:
-        try:
-            sock = response.fp.raw._sock  # type: ignore[attr-defined]
-            sock.settimeout(max(0.05, seconds))
-        except Exception:
-            pass
-
-    def raw_chunks() -> Any:
-        nonlocal decompressor, wire_bytes
-        if hasattr(response, "read1"):
-            while True:
-                if grace_deadline is not None:
-                    _set_socket_timeout(grace_deadline - clock())
-                else:
-                    _set_socket_timeout(
-                        min(stall_ms / 1000, start + timeout - clock())
-                    )
-                chunk = response.read1(65536)
-                wire_bytes += len(chunk)
-                if not chunk:
-                    if decompressor is not None:
-                        tail = decompressor.flush()
-                        if tail:
-                            yield tail
-                    return
-                if decompressor is not None:
-                    pending = chunk
-                    produced = False
-                    while pending:
-                        out = decompressor.decompress(pending, 1024 * 1024)
-                        pending = decompressor.unconsumed_tail
-                        if decompressor.unused_data:
-                            pending = decompressor.unused_data + pending
-                            decompressor = zlib.decompressobj(wbits=31)
-                        if out:
-                            produced = True
-                            yield out
-                    if not produced:
-                        if wire_bytes > 64 * 1024 * 1024:
-                            raise ValueError("stream wire bytes exceed 64 MiB cap")
-                        if clock() - start > timeout:
-                            raise TimeoutError(
-                                f"overall timeout {timeout}s exceeded mid-stream"
-                            )
-                        continue
-                    continue
-                yield chunk
-        else:
-            while True:
-                line = response.readline()
-                if not line:
-                    return
-                yield line if isinstance(line, bytes) else str(line).encode()
-
-    buffer = b""
-    data_lines: list[str] = []
-
-    def dispatch() -> bool:
-        """Feed one pending SSE event; True when consumption ends."""
-        nonlocal data_events, termination, detail, grace_deadline
-        if not data_lines:
-            return False
-        data = "\n".join(data_lines)
-        data_lines.clear()
-        data_events += 1
-        if grace_deadline is not None:
-            # Post-finish grace: only usage / [DONE] count now.
-            if data.strip() == "[DONE]":
-                collector.done = True
-                return True
-            try:
-                chunk = json.loads(data)
-            except (ValueError, RecursionError):
-                return False
-            if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
-                if chunk["usage"]:
-                    collector.usage = chunk["usage"]
-            return False
-        collector.feed(data, clock())
-        if collector.provider_error:
-            termination, detail = "provider", collector.provider_error
-            return True
-        if collector.done:
-            return True
-        if collector.finish_reason:
-            grace_deadline = min(clock() + min(2.0, stall_ms / 1000), start + timeout)
-        return False
-
-    def handle_line(raw: bytes) -> bool:
-        nonlocal content_lines
-        line = raw.decode("utf-8", errors="replace")
-        line = line.lstrip("\ufeff").rstrip("\r\n")
-        if not line:
-            return dispatch()
-        if line.startswith(":"):
-            return False
-        content_lines += 1
-        field, _, value = line.partition(":")
-        if value.startswith(" "):
-            value = value[1:]
-        if field == "data":
-            data_lines.append(value)
-        return False
-
-    try:
-        done_reading = False
-        for chunk in raw_chunks():
-            now = clock()
-            last_byte_at = now
-            total_bytes += len(chunk)
-            if wire_bytes > 64 * 1024 * 1024:
-                termination = "app"
-                detail = "stream wire bytes exceed 64 MiB cap"
-                break
-            if total_bytes > 32 * 1024 * 1024:
-                termination = "app"
-                detail = "stream exceeds 32 MiB cap"
-                break
-            if grace_deadline is not None and now > grace_deadline:
-                break
-            if grace_deadline is None and now - start > timeout:
-                termination = "timeout"
-                detail = f"overall timeout {timeout}s exceeded mid-stream"
-                break
-            buffer += chunk
-            if buffer.endswith(b"\r"):
-                buffer, held = buffer[:-1], b"\r"
-            else:
-                held = b""
-            buffer = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            buffer += held
-            if b"\n" in buffer:
-                lines = buffer.split(b"\n")
-                buffer = lines.pop()
-                for raw_line in lines:
-                    if grace_deadline is None and clock() - start > timeout:
-                        termination = "timeout"
-                        detail = f"overall timeout {timeout}s exceeded mid-stream"
-                        done_reading = True
-                        break
-                    if handle_line(raw_line):
-                        done_reading = True
-                        break
-                    if data_lines and grace_deadline is None:
-                        last = data_lines[-1]
-                        pending = "\n".join(data_lines)
-                        parses = False
-                        try:
-                            json.loads(pending)
-                            parses = True
-                        except (ValueError, RecursionError):
-                            pass
-                        if last.strip() == "[DONE]" or (
-                            parses and '"finish_reason"' in pending
-                            and '"finish_reason": null' not in pending
-                            and '"finish_reason":null' not in pending
-                        ):
-                            if dispatch():
-                                done_reading = True
-                                break
-            if done_reading:
-                break
-        else:
-            if buffer:
-                handle_line(buffer)
-            dispatch()
-    except (TimeoutError, OSError, http.client.HTTPException,
-            EOFError, ValueError, zlib.error) as exc:
-        # Flush a pending event (finish/[DONE]/error without the
-        # trailing blank line) before classifying the ending.
-        if termination is None and buffer:
-            handle_line(buffer)
-            buffer = b""
-        if termination is None:
-            dispatch()
-        now = clock()
-        if collector.provider_error:
-            termination, detail = "provider", collector.provider_error
-        elif collector.done or collector.finish_reason:
-            termination = None  # resolved as complete below
-        elif isinstance(exc, TimeoutError) and now - start >= timeout:
-            termination = "timeout"
-            detail = f"overall timeout {timeout}s exceeded"
-        elif isinstance(exc, TimeoutError) and \
-                (now - last_byte_at) * 1000 >= stall_ms * 0.9:
-            termination = "stalled"
-            detail = f"no stream bytes for {stall_ms:.0f}ms"
-        elif isinstance(exc, TimeoutError):
-            termination, detail = "timeout", str(exc) or "timed out"
-        elif isinstance(exc, (EOFError, ValueError)):
-            termination, detail = "app", f"unreadable stream body: {exc}"
-        else:
-            termination, detail = "network", str(exc)
-    if termination is None and declared_length is not None \
-            and wire_bytes < declared_length \
-            and not (collector.done or collector.finish_reason):
-        termination = "network"
-        detail = "connection closed before Content-Length bytes arrived"
-    if termination is None:
-        if collector.done or collector.finish_reason:
-            termination = "complete"
-        elif collector.chunks == 0 and collector.parse_errors:
-            termination = "app"
-            detail = (
-                f"{collector.parse_errors} SSE payload(s) did not parse "
-                "as chat chunks"
-            )
-        elif collector.chunks == 0 and content_lines and not data_events:
-            termination = "app"
-            detail = "response body was not SSE (no data: lines)"
-        elif collector.chunks == 0:
-            termination = "provider"
-            detail = "stream ended with no chunks (unexpected termination)"
-        else:
-            termination = "provider"
-            detail = "stream ended without [DONE] or finish_reason (unexpected termination)"
-    if _watchdog is not None:
-        _watchdog.cancel()
-    detail = scrub(detail)[:500] if detail else detail
-    metrics = collector.metrics(termination, detail)
-    error = None
-    if termination != "complete":
-        error = f"stream {termination}: {detail}" if detail else f"stream {termination}"
-    return {
-        "text": scrub(collector.text),
-        "tool_calls": [
-            {"name": scrub(c["name"]) if c["name"] else None,
-             "arguments": scrub(c["arguments"])}
-            for c in collector.tool_calls
-        ],
-        "stream": metrics,
-        "latency_ms": round((clock() - start) * 1000, 2),
-        "usage": collector.usage,
-        "error": scrub(error) if error else None,
-        "finish_reason": collector.finish_reason,
-        "retries": retries,
-    }
 
 def _type_name(value: Any) -> str:
     if isinstance(value, bool):
@@ -1683,60 +1141,11 @@ def tool_failure_category(failure: str) -> str | None:
     return None
 
 
-def check_stream(
-    case: dict[str, Any], result: dict[str, Any]
-) -> tuple[list[str], list[str]]:
-    """(failures, events) for a streaming case.
-
-    Provider errors, stalls, unexpected termination and TTFT budget
-    misses fail the attempt. Network, timeout and app terminations
-    are events: reported and counted in completion rate, but never
-    blamed on the model.
-    """
-    if not case.get("stream"):
-        return [], []
-    metrics = result.get("stream")
-    if not isinstance(metrics, dict):
-        return [], ["stream app: caller returned no stream metrics"]
-    termination = metrics.get("termination")
-    detail = metrics.get("detail")
-    label = f"stream {termination}" + (f": {detail}" if detail else "")
-    if metrics.get("partial"):
-        label += " (partial response received)"
-    if termination in STREAM_MODEL_BLAMED:
-        return [label], []
-    if termination != "complete":
-        return [], [label]
-    failures: list[str] = []
-    max_ttft = case.get("max_ttft_ms")
-    if max_ttft is not None:
-        observed = metrics.get("first_visible_ms")
-        if observed is None:
-            failures.append(
-                "stream ttft: no visible output arrived "
-                "(reasoning/tool tokens do not count)"
-            )
-        elif observed > max_ttft:
-            failures.append(
-                f"stream ttft: first visible output {observed:.0f}ms "
-                f"exceeds {max_ttft}ms"
-            )
-    return failures, []
-
-
 def check_response(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
     """Return a list of failure reasons; empty means the response passed."""
     failures: list[str] = []
-    stream_failures, stream_events = check_stream(case, result)
     if result.get("error"):
-        if stream_failures:
-            return stream_failures
-        if stream_events:
-            # Network/timeout/app cut the stream: not the model's
-            # fault, and partial text must not fail content checks.
-            return []
         return [f"request error: {result['error']}"]
-    failures.extend(stream_failures)
     if result.get("finish_reason") == "length":
         failures.append(
             "response truncated (finish_reason=length, hit max_tokens)"
@@ -1902,57 +1311,6 @@ def _usage_tokens(attempt: dict[str, Any]) -> tuple[int, int]:
     return clean(prompt), clean(completion)
 
 
-def stream_summary(attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Aggregate stream metrics; None when no attempt streamed."""
-    metrics = [
-        a["stream"] for a in attempts if isinstance(a.get("stream"), dict)
-    ]
-    if not metrics:
-        return None
-    ttfts = [m["ttft_ms"] for m in metrics if m.get("ttft_ms") is not None]
-    visible = [
-        m["first_visible_ms"] for m in metrics
-        if m.get("first_visible_ms") is not None
-    ]
-    inter_avgs = [
-        (m["inter_token_avg_ms"],
-         max(1, m.get("content_chunks", m.get("chunks", 1)) - 1))
-        for m in metrics if m.get("inter_token_avg_ms") is not None
-    ]
-    inter_mins = [
-        m["inter_token_min_ms"] for m in metrics
-        if m.get("inter_token_min_ms") is not None
-    ]
-    terminations: dict[str, int] = {}
-    for metric in metrics:
-        key = metric.get("termination") or "app"
-        terminations[key] = terminations.get(key, 0) + 1
-    return {
-        "attempts": len(metrics),
-        "ttft_ms_p50": percentile(ttfts, 50) if ttfts else None,
-        "ttft_ms_p95": percentile(ttfts, 95) if ttfts else None,
-        "ttft_ms_p99": percentile(ttfts, 99) if ttfts else None,
-        "ttft_p99_reliable": len(ttfts) >= P99_MIN_SAMPLES,
-        "ttft_samples": len(ttfts),
-        "first_visible_ms_p50": percentile(visible, 50) if visible else None,
-        "first_visible_ms_p95": percentile(visible, 95) if visible else None,
-        "inter_token_avg_ms": (
-            round(
-                sum(avg * weight for avg, weight in inter_avgs)
-                / sum(weight for _, weight in inter_avgs),
-                2,
-            )
-            if inter_avgs else None
-        ),
-        "inter_token_min_ms": min(inter_mins) if inter_mins else None,
-        "completion_rate": round(
-            sum(1 for m in metrics if m.get("completed")) / len(metrics), 4
-        ),
-        "partial_count": sum(1 for m in metrics if m.get("partial")),
-        "termination_counts": terminations,
-    }
-
-
 def run_suite(
     suite: dict[str, Any],
     caller: Caller,
@@ -1990,45 +1348,28 @@ def run_suite(
             result.setdefault("finish_reason", None)
             result.setdefault("retries", 0)
             result.setdefault("tool_calls", [])
-            result.setdefault("stream", None)
             failures = check_response(case, result)
-            _, stream_events = check_stream(case, result)
             failures = [f[:500] for f in failures[:50]] + (
                 [f"+{len(failures) - 50} more failures"]
                 if len(failures) > 50 else []
             )
-            attempts.append({
-                **result,
-                "failures": failures,
-                "stream_events": stream_events,
-                "passed": not failures,
-            })
-        # A stream cut by network/timeout/app is not a model
-        # failure, so those attempts are excluded from the scored
-        # denominators instead of counting as successes; completion
-        # rate is where they show up. If every attempt was cut,
-        # there is no evidence the model works: rates are 0, never
-        # a perfect score for a suite that never got an answer.
-        scored = [a for a in attempts if not a.get("stream_events")]
-        successes = [a for a in scored if not a.get("error")]
-        success_rate = len(successes) / len(scored) if scored else 0.0
-        pass_rate = (
-            sum(1 for a in scored if a["passed"]) / len(scored)
-            if scored else 0.0
-        )
+            attempts.append({**result, "failures": failures, "passed": not failures})
+        successes = [a for a in attempts if not a.get("error")]
+        success_rate = len(successes) / repeat
+        pass_rate = sum(1 for a in attempts if a["passed"]) / repeat
         consist = consistency([
             "tool:" + _canonical_tool_calls(a)
             if declared_tool_names(case) and not case.get("expect_no_tool")
             and a.get("tool_calls")
             else "text:" + a["text"].strip()
-            for a in scored
-        ]) if successes else 0.0
+            for a in attempts
+        ])
         is_tool_case = bool(declared_tool_names(case))
         tool_failure_counts: dict[str, int] = {}
         tool_pass_rate = None
         if is_tool_case:
             clean = 0
-            for attempt in scored:
+            for attempt in attempts:
                 categories = [
                     tool_failure_category(f) for f in attempt["failures"]
                 ]
@@ -2042,8 +1383,8 @@ def run_suite(
                     total_tool_failures[category] = (
                         total_tool_failures.get(category, 0) + 1
                     )
-            tool_pass_rate = round(clean / len(scored), 4) if scored else 0.0
-            tool_attempts += len(scored)
+            tool_pass_rate = round(clean / repeat, 4)
+            tool_attempts += repeat
             tool_passes += clean
         if case.get("expect_consistency", True):
             score = 100 * (0.4 * success_rate + 0.4 * pass_rate + 0.2 * consist)
@@ -2074,7 +1415,6 @@ def run_suite(
                 "retries": case_retries,
                 "tool_call_pass_rate": tool_pass_rate,
                 "tool_failure_counts": tool_failure_counts,
-                "stream": stream_summary(attempts),
                 "score": round(score, 2),
                 "attempts": attempts,
             }
@@ -2102,11 +1442,6 @@ def run_suite(
             round(tool_passes / tool_attempts, 4) if tool_attempts else None
         ),
         "tool_failure_counts": total_tool_failures,
-        "stream": stream_summary([
-            attempt
-            for case_report in case_reports
-            for attempt in case_report["attempts"]
-        ]),
         "cases": case_reports,
     }
 
@@ -2128,17 +1463,6 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
                 "use a single-model report as baseline"
             )
         data = data["models"][0]
-    if isinstance(data, dict) and isinstance(data.get("stream"), dict):
-        stream = data["stream"]
-        for key in list(stream.keys()):
-            value = stream.get(key)
-            if value is not None and not (
-                _is_number(value) and abs(value) <= 1e9
-            ):
-                stream[key] = None
-        rate = stream.get("completion_rate")
-        if rate is not None and not 0 <= rate <= 1:
-            stream["completion_rate"] = None
     if not isinstance(data, dict) or not _is_number(data.get("overall_score")):
         raise ConfigError(
             'baseline must be an airt JSON report with a numeric "overall_score"'
@@ -2178,41 +1502,14 @@ def compare_baseline(
             {"id": case_id, "baseline": base, "current": current, "delta": delta}
         )
     delta = round(report["overall_score"] - baseline["overall_score"], 2)
-    stream_delta = None
-    regressed = delta < -max_score_drop
-    base_stream = baseline.get("stream")
-    current_stream = report.get("stream")
-    if isinstance(base_stream, dict) and isinstance(current_stream, dict):
-        def _diff(key: str) -> float | None:
-            base, current = base_stream.get(key), current_stream.get(key)
-            if _is_number(base) and _is_number(current):
-                return round(current - base, 4)
-            return None
-
-        stream_delta = {
-            "ttft_ms_p50_delta": _diff("ttft_ms_p50"),
-            "ttft_ms_p95_delta": _diff("ttft_ms_p95"),
-            "ttft_ms_p99_delta": _diff("ttft_ms_p99"),
-            "first_visible_ms_p95_delta": _diff("first_visible_ms_p95"),
-            "inter_token_avg_ms_delta": _diff("inter_token_avg_ms"),
-            "completion_rate_delta": _diff("completion_rate"),
-        }
-        completion_delta = stream_delta["completion_rate_delta"]
-        if completion_delta is not None and completion_delta < -0.10:
-            regressed = True
     return {
         "baseline_score": baseline["overall_score"],
         "current_score": report["overall_score"],
         "delta": delta,
         "max_score_drop": max_score_drop,
-        "regressed": regressed,
+        "regressed": delta < -max_score_drop,
         "case_deltas": case_deltas,
-        "stream_delta": stream_delta,
     }
-
-
-def _ms(value: Any) -> str:
-    return f"{value:.0f} ms" if _is_number(value) else "-"
 
 
 def _md_cell(value: Any) -> str:
@@ -2265,7 +1562,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         overall_rate = report.get("tool_call_pass_rate")
         lines += [
             "",
-            f"Tool-call pass rate: {overall_rate:.0%} overall" if overall_rate is not None else "Tool-call pass rate: n/a (all attempts cut)",
+            f"Tool-call pass rate: {overall_rate:.0%} overall",
             "",
         ]
         for case in tool_cases:
@@ -2277,52 +1574,6 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"- `{_md_cell(case['id'])}`: "
                 f"{case['tool_call_pass_rate']:.0%} ({detail})"
-            )
-    stream_cases = [c for c in report["cases"] if c.get("stream")]
-    if stream_cases:
-        overall_stream = report.get("stream") or {}
-        p99_note = (
-            "" if overall_stream.get("ttft_p99_reliable")
-            else f" (p99 unreliable: only {overall_stream.get('ttft_samples', 0)}"
-                 f" TTFT samples, need {P99_MIN_SAMPLES}+)"
-        )
-        lines += [
-            "",
-            f"Streaming: completion {overall_stream.get('completion_rate', 0):.0%}, "
-            f"TTFT p50 {_ms(overall_stream.get('ttft_ms_p50'))} / "
-            f"p95 {_ms(overall_stream.get('ttft_ms_p95'))} / "
-            f"p99 {_ms(overall_stream.get('ttft_ms_p99'))}{p99_note}, "
-            f"first visible p95 "
-            f"{_ms(overall_stream.get('first_visible_ms_p95'))}, "
-            f"inter-token avg {_ms(overall_stream.get('inter_token_avg_ms'))} "
-            f"(min {_ms(overall_stream.get('inter_token_min_ms'))})",
-            "",
-        ]
-        for case in stream_cases:
-            summary = case["stream"]
-            counts = summary.get("termination_counts") or {}
-            detail = ", ".join(
-                f"{k} x{v}" for k, v in sorted(counts.items())
-            )
-            lines.append(
-                f"- `{_md_cell(case['id'])}`: completion "
-                f"{summary['completion_rate']:.0%}, TTFT p50 "
-                f"{_ms(summary.get('ttft_ms_p50'))} / p95 "
-                f"{_ms(summary.get('ttft_ms_p95'))} / p99 "
-                f"{_ms(summary.get('ttft_ms_p99'))}, terminations: {detail}"
-                + (f", partial x{summary['partial_count']}"
-                   if summary.get("partial_count") else "")
-            )
-        events = [
-            (case["id"], event)
-            for case in report["cases"]
-            for attempt in case["attempts"]
-            for event in attempt.get("stream_events", [])
-        ]
-        for case_id, event in events:
-            lines.append(
-                f"- `{_md_cell(case_id)}`: {_md_cell(event)} "
-                "(not counted against the model)"
             )
     baseline = report.get("baseline")
     if baseline:
@@ -2338,20 +1589,6 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"- `{_md_cell(entry['id'])}`: {entry['baseline']} -> "
                     f"{entry['current']} ({entry['delta']:+.2f})"
                 )
-        stream_delta = baseline.get("stream_delta")
-        if stream_delta:
-            parts = []
-            if stream_delta.get("ttft_ms_p95_delta") is not None:
-                parts.append(
-                    f"TTFT p95 {stream_delta['ttft_ms_p95_delta']:+.0f} ms"
-                )
-            if stream_delta.get("completion_rate_delta") is not None:
-                parts.append(
-                    "completion "
-                    f"{stream_delta['completion_rate_delta'] * 100:+.0f} pts"
-                )
-            if parts:
-                lines.append("- streaming vs baseline: " + ", ".join(parts))
     failures = [
         (case["id"], failure)
         for case in report["cases"]
@@ -2372,41 +1609,21 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def render_compare_markdown(reports: list[dict[str, Any]]) -> str:
     ranked = sorted(reports, key=lambda r: r["overall_score"], reverse=True)
-    any_stream = any(r.get("stream") for r in reports)
-    header = "| Rank | Model | Score | Grade | p95 |"
-    divider = "| ---: | --- | ---: | --- | ---: |"
-    if any_stream:
-        header += " TTFT p95 | Completion |"
-        divider += " ---: | ---: |"
-    header += " Tokens | Est. cost | Retries |"
-    divider += " ---: | ---: | ---: |"
     lines = [
         f"# AI Reliability Comparison: {_md_cell(ranked[0]['suite'])}",
         "",
-        header,
-        divider,
+        "| Rank | Model | Score | Grade | p95 | Tokens | Est. cost | Retries |",
+        "| ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |",
     ]
     for rank, report in enumerate(ranked, start=1):
-        row = (
+        lines.append(
             f"| {rank} | {_md_cell(report.get('model'))} "
             f"| {report['overall_score']} | {report['grade']} "
             f"| {report.get('latency_ms_p95', 0):.0f} ms "
-        )
-        if any_stream:
-            summary = report.get("stream") or {}
-            ttft = summary.get("ttft_ms_p95")
-            completion = summary.get("completion_rate")
-            row += (
-                f"| {ttft:.0f} ms " if ttft is not None else "| - "
-            ) + (
-                f"| {completion:.0%} " if completion is not None else "| - "
-            )
-        row += (
             f"| {report.get('total_tokens', 0)} "
             f"| ${report.get('estimated_cost_usd', 0):.6f} "
             f"| {report.get('total_retries', 0)} |"
         )
-        lines.append(row)
     lines.append("")
     for report in reports:
         lines.append(render_markdown(report))

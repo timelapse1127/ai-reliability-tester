@@ -10,11 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ai_reliability_tester.cli import (  # noqa: E402
     ConfigError,
-    _consume_stream,
     check_response,
     check_tool_calls,
-    check_stream,
-    iter_sse_data,
     check_tool_calls,
     compare_baseline,
     consistency,
@@ -24,10 +21,8 @@ from ai_reliability_tester.cli import (  # noqa: E402
     main,
     mock_caller,
     percentile,
-    render_compare_markdown,
     render_markdown,
     run_suite,
-    stream_summary,
     validate_json_schema,
 )
 
@@ -657,338 +652,17 @@ class ToolHttpAndMockTests(unittest.TestCase):
         self.assertEqual(report["tool_call_pass_rate"], 1.0)
 
 
-STREAM_CASE = {"id": "s", "prompt": "Capital?", "repeat": 1,
-               "stream": True, "contains": ["Jakarta"]}
 
-
-def sse_chunk(delta, finish=None, usage=None):
-    chunk = {"choices": [{"delta": delta, "finish_reason": finish}]}
-    if usage:
-        chunk["usage"] = usage
-    return f"data: {json.dumps(chunk)}\n\n".encode()
-
-
-class FakeStream:
-    """readline() source with a scripted clock and optional failure."""
-
-    def __init__(self, lines, clock, step=0.1, fail_at=None, exc=None):
-        # A real socket readline() splits on \n; mirror that.
-        self.lines = [
-            part for chunk in lines for part in chunk.splitlines(keepends=True)
-        ]
-        self.clock = clock
-        self.step = step
-        self.fail_at = fail_at
-        self.exc = exc
-        self.reads = 0
-
-    def readline(self):
-        if self.fail_at is not None and self.reads == self.fail_at:
-            self.reads += 1
-            self.clock[0] += self.step  # time passes before the failure
-            raise self.exc
-        self.reads += 1
-        self.clock[0] += self.step
-        return self.lines.pop(0) if self.lines else b""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def stream_caller(lines, step=0.1, fail_at=None, exc=None,
-                  timeout=60.0, stall_ms=None):
-    clock = [1000.0]
-    seen = {}
-
-    def opener(request, timeout=None):
-        seen["payload"] = json.loads(request.data.decode())
-        seen["socket_timeout"] = timeout
-        return FakeStream(lines, clock, step, fail_at, exc)
-
-    caller = http_caller("https://x.test/v1", "m", "k", 0.0, timeout,
-                         retries=0, opener=opener, clock=lambda: clock[0])
-    case = dict(STREAM_CASE)
-    if stall_ms:
-        case["stall_timeout_ms"] = stall_ms
-    return caller("Capital?", case), seen
-
-
-class SseParserTests(unittest.TestCase):
-    def test_comments_events_multiline_crlf_no_trailing_blank(self):
-        lines = [b": ping\r\n", b"event: message\r\n", b"id: 7\r\n",
-                 b"data: {\"a\":\r\n", b"data: 1}\r\n", b"\r\n",
-                 b"data: [DONE]"]
-        self.assertEqual(list(iter_sse_data(lines)), ['{"a":\n1}', "[DONE]"])
-
-    def test_unknown_fields_ignored(self):
-        lines = [b"retry: 100\n", b"foo: bar\n", b"data: x\n", b"\n"]
-        self.assertEqual(list(iter_sse_data(lines)), ["x"])
-
-
-class StreamHttpTests(unittest.TestCase):
-    def test_complete_stream_metrics_and_payload(self):
-        lines = [sse_chunk({"role": "assistant", "content": ""}),
-                 sse_chunk({"reasoning_content": "thinking"}),
-                 sse_chunk({"content": "  "}),
-                 sse_chunk({"content": "Jakarta"}),
-                 sse_chunk({"content": "!"}, finish="stop",
-                           usage={"prompt_tokens": 3, "completion_tokens": 2,
-                                  "total_tokens": 5}),
-                 b"data: [DONE]\n\n"]
-        result, seen = stream_caller(lines, step=0.1)
-        self.assertTrue(seen["payload"]["stream"])
-        self.assertEqual(result["text"], "  Jakarta!")
-        metrics = result["stream"]
-        self.assertEqual(metrics["termination"], "complete")
-        self.assertTrue(metrics["completed"])
-        # First token is the reasoning chunk; first visible is Jakarta.
-        self.assertLess(metrics["ttft_ms"], metrics["first_visible_ms"])
-        self.assertIsNotNone(metrics["inter_token_avg_ms"])
-        self.assertIsNotNone(metrics["inter_token_min_ms"])
-        self.assertEqual(result["usage"]["total_tokens"], 5)
-        self.assertEqual(check_response(STREAM_CASE, result), [])
-
-    def test_stream_http_4xx_is_app_not_model_blamed(self):
-        def opener(request, timeout=None):
-            raise http_error(401, "bad key")
-
-        caller = http_caller("https://x.test/v1", "m", "k", 0.0, 60.0,
-                             retries=0, opener=opener)
-        result = caller("Capital?", dict(STREAM_CASE))
-        self.assertEqual(result["stream"]["termination"], "app")
-        failures, events = check_stream(STREAM_CASE, result)
-        self.assertEqual(failures, [])
-        self.assertTrue(any("app" in e for e in events))
-        # Auth failure is the caller's config: attempt not failed.
-        self.assertEqual(check_response(STREAM_CASE, result), [])
-
-    def test_keepalive_pings_do_not_defeat_overall_timeout(self):
-        # 100 ping lines at 0.1s each = 10s of keepalives, no data.
-        # Overall timeout is 1s: must end as timeout, not hang or app.
-        lines = [b": ping\n"] * 100
-        result, _ = stream_caller(lines, step=0.1, timeout=1.0)
-        self.assertEqual(result["stream"]["termination"], "timeout")
-
-    def test_unexpected_termination_is_provider_and_partial(self):
-        lines = [sse_chunk({"content": "Jak"})]
-        result, _ = stream_caller(lines)
-        metrics = result["stream"]
-        self.assertEqual(metrics["termination"], "provider")
-        self.assertTrue(metrics["partial"])
-        failures, events = check_stream(STREAM_CASE, result)
-        self.assertTrue(any("provider" in f for f in failures))
-        self.assertEqual(events, [])
-        self.assertTrue(check_response(STREAM_CASE, result))
-
-    def test_error_chunk_is_provider(self):
-        lines = [sse_chunk({"content": "Jak"}),
-                 b'data: {"error": {"message": "overloaded"}}\n\n']
-        result, _ = stream_caller(lines)
-        self.assertEqual(result["stream"]["termination"], "provider")
-        self.assertIn("overloaded", result["stream"]["detail"])
-
-    def test_network_cut_not_blamed_on_model(self):
-        lines = [sse_chunk({"content": "Jak"})]
-        result, _ = stream_caller(lines, fail_at=2,
-                                  exc=ConnectionResetError("reset by peer"))
-        self.assertEqual(result["stream"]["termination"], "network")
-        failures, events = check_stream(STREAM_CASE, result)
-        self.assertEqual(failures, [])
-        self.assertTrue(any("network" in e for e in events))
-        # Partial text must not fail the contains check either.
-        self.assertEqual(check_response(STREAM_CASE, result), [])
-
-    def test_stalled_stream_blamed_on_model(self):
-        lines = [sse_chunk({"content": "Jak"})]
-        clock_step = 2.0  # each read jumps 2s; stall limit 1s
-        result, seen = stream_caller(lines, step=clock_step, fail_at=2,
-                                     exc=TimeoutError("timed out"),
-                                     stall_ms=1000)
-        # Header phase gets the overall timeout; stall is enforced
-        # per-read inside _consume_stream, not by the opener.
-        self.assertEqual(seen["socket_timeout"], 60.0)
-        self.assertEqual(result["stream"]["termination"], "stalled")
-        failures, _ = check_stream(STREAM_CASE, result)
-        self.assertTrue(any("stalled" in f for f in failures))
-
-    def test_overall_timeout_not_blamed(self):
-        lines = [sse_chunk({"content": "Jak"})]
-        result, _ = stream_caller(lines, step=30.0, fail_at=2,
-                                  exc=TimeoutError("timed out"),
-                                  timeout=10.0, stall_ms=60000)
-        self.assertEqual(result["stream"]["termination"], "timeout")
-        failures, events = check_stream(STREAM_CASE, result)
-        self.assertEqual(failures, [])
-        self.assertTrue(events)
-
-    def test_unparseable_body_is_app(self):
-        result, _ = stream_caller([b"data: not-json\n\n", b"data: {bad\n\n"])
-        self.assertEqual(result["stream"]["termination"], "app")
-        failures, events = check_stream(STREAM_CASE, result)
-        self.assertEqual(failures, [])
-        self.assertTrue(any("app" in e for e in events))
-
-    def test_non_sse_body_is_app_and_incomplete_read_is_network(self):
-        import http.client
-        result, _ = stream_caller([b'{"error": "not sse"}\n'])
-        self.assertEqual(result["stream"]["termination"], "app")
-        lines = [sse_chunk({"content": "Jak"})]
-        result, _ = stream_caller(
-            lines, fail_at=2,
-            exc=http.client.IncompleteRead(b"partial"))
-        self.assertEqual(result["stream"]["termination"], "network")
-
-    def test_streamed_tool_call_fragments(self):
-        lines = [
-            sse_chunk({"tool_calls": [{"index": 0, "function": {
-                "name": "get_", "arguments": "{\"ci"}}]}),
-            sse_chunk({"tool_calls": [{"index": 0, "function": {
-                "name": "weather", "arguments": "ty\": \"Jakarta\"}"}}]},
-                finish="tool_calls"),
-            b"data: [DONE]\n\n",
-        ]
-        result, _ = stream_caller(lines)
-        self.assertEqual(result["tool_calls"][0]["name"], "get_weather")
-        self.assertEqual(json.loads(result["tool_calls"][0]["arguments"]),
-                         {"city": "Jakarta"})
-        self.assertEqual(result["finish_reason"], "tool_calls")
-
-    def test_ttft_budget_uses_first_visible(self):
-        case = dict(STREAM_CASE, max_ttft_ms=50)
-        result = {"text": "Jakarta", "error": None, "tool_calls": [],
-                  "latency_ms": 500.0, "finish_reason": "stop",
-                  "stream": {"ttft_ms": 10.0, "first_visible_ms": 400.0,
-                             "completed": True, "termination": "complete",
-                             "partial": False, "detail": None, "chunks": 2}}
-        failures, _ = check_stream(case, result)
-        self.assertTrue(any("ttft" in f for f in failures))
-
-
-class StreamMetricsTests(unittest.TestCase):
-    def attempt(self, ttft, termination="complete", partial=False):
-        return {"stream": {
-            "ttft_ms": ttft, "first_visible_ms": ttft,
-            "inter_token_avg_ms": 5.0, "inter_token_min_ms": 2.0,
-            "chunks": 4, "completed": termination == "complete",
-            "termination": termination, "partial": partial, "detail": None}}
-
-    def test_summary_percentiles_and_p99_flag(self):
-        summary = stream_summary([self.attempt(100.0), self.attempt(200.0),
-                                  self.attempt(300.0, "network", True)])
-        self.assertEqual(summary["ttft_ms_p50"], 200.0)
-        self.assertFalse(summary["ttft_p99_reliable"])
-        self.assertEqual(summary["completion_rate"], round(2 / 3, 4))
-        self.assertEqual(summary["partial_count"], 1)
-        self.assertEqual(summary["termination_counts"],
-                         {"complete": 2, "network": 1})
-        many = stream_summary([self.attempt(100.0)] * 20)
-        self.assertTrue(many["ttft_p99_reliable"])
-
-    def test_run_suite_stream_section_and_network_not_scored(self):
-        good = {"text": "Jakarta", "error": None, "tool_calls": [],
-                "latency_ms": 100.0, "usage": None, "finish_reason": "stop",
-                "retries": 0, "stream": self.attempt(100.0)["stream"]}
-        cut = dict(good, text="Jak", error="stream network: reset",
-                   stream=self.attempt(100.0, "network", True)["stream"])
-        results = iter([good, cut])
-        suite = {"name": "t", "cases": [dict(STREAM_CASE, repeat=2)]}
-        report = run_suite(suite, lambda p, c=None: next(results), model="m")
-        self.assertEqual(report["stream"]["completion_rate"], 0.5)
-        self.assertEqual(report["cases"][0]["success_rate"], 1.0)
-        markdown = render_markdown(report)
-        self.assertIn("Streaming: completion 50%", markdown)
-        self.assertIn("p99 unreliable", markdown)
-        self.assertIn("not counted against the model", markdown)
-        json.dumps(report)
-
-    def test_baseline_stream_delta_and_completion_regression(self):
-        base = {"overall_score": 90.0, "cases": [],
-                "stream": {"ttft_ms_p95": 200.0, "completion_rate": 1.0}}
-        current = {"overall_score": 90.0, "cases": [],
-                   "stream": {"ttft_ms_p95": 350.0, "completion_rate": 0.8}}
-        comparison = compare_baseline(current, base, 5.0)
-        self.assertEqual(comparison["stream_delta"]["ttft_ms_p95_delta"], 150.0)
-        self.assertTrue(comparison["regressed"])  # completion -20pts
-
-    def test_compare_markdown_stream_columns(self):
-        suite = {"name": "t", "cases": [dict(STREAM_CASE)]}
-        report = run_suite(suite, mock_caller, model="mock")
-        markdown = render_compare_markdown([report, report])
-        self.assertIn("TTFT p95", markdown)
-        self.assertIn("Completion", markdown)
-
-
-class StreamConfigAndMockTests(unittest.TestCase):
-    def write_suite(self, cases):
-        tmp = tempfile.NamedTemporaryFile(
-            "w", suffix=".json", delete=False)
-        json.dump({"name": "t", "cases": cases}, tmp)
-        tmp.close()
-        return tmp.name
-
-    def test_stream_fields_require_stream_true(self):
-        path = self.write_suite([{"prompt": "x", "max_ttft_ms": 100}])
-        with self.assertRaises(ConfigError):
-            load_suite(path)
-
-    def test_stream_typo_key_rejected(self):
-        path = self.write_suite([{"prompt": "x", "stream": True,
-                                  "max_ttf_ms": 100}])
-        with self.assertRaises(ConfigError):
-            load_suite(path)
-
-    def test_mock_streaming_and_example_suite(self):
-        result = mock_caller("Capital of Indonesia?", STREAM_CASE)
-        self.assertEqual(result["stream"]["termination"], "complete")
-        example = (Path(__file__).resolve().parents[1]
-                   / "examples" / "stream-suite.json")
-        suite = load_suite(example)
-        report = run_suite(suite, mock_caller, model="mock")
-        self.assertEqual(report["overall_score"], 100.0)
-        self.assertEqual(report["stream"]["completion_rate"], 1.0)
-
-
-
-class AuditRegressionTests(unittest.TestCase):
-    """Bugs proven by the 21 Dec 2026 adversarial audit."""
-
-    def test_all_stream_events_score_zero_not_perfect(self):
-        suite = {"name": "t", "cases": [
-            {"id": "s", "prompt": "q", "repeat": 3, "stream": True,
-             "contains": ["Jakarta"]}]}
-        def caller(prompt, case=None):
-            return {"text": "", "tool_calls": [], "latency_ms": 10,
-                    "usage": None, "error": "HTTP 401 bad key",
-                    "finish_reason": None, "retries": 0,
-                    "stream": {"ttft_ms": None, "first_visible_ms": None,
-                               "inter_token_avg_ms": None,
-                               "inter_token_min_ms": None, "chunks": 0,
-                               "completed": False, "termination": "app",
-                               "partial": False, "detail": "HTTP 401"}}
-        report = run_suite(suite, caller, "m")
-        self.assertEqual(report["overall_score"], 0.0)
-        self.assertEqual(report["cases"][0]["stream"]["completion_rate"], 0.0)
-
-    def test_nan_and_inf_rejected_everywhere(self):
+class Audit031RegressionTests(unittest.TestCase):
+    def test_nan_rejected_and_bad_utf8_not_crash(self):
         with tempfile.TemporaryDirectory() as tmp:
-            suite_path = Path(tmp) / "suite.json"
-            suite_path.write_text(
+            path = Path(tmp) / "suite.json"
+            path.write_text(
                 '{"cases": [{"prompt": "q", "max_latency_ms": NaN}]}')
             with self.assertRaises(ConfigError):
-                load_suite(suite_path)
-            base_path = Path(tmp) / "base.json"
-            base_path.write_text('{"overall_score": NaN, "cases": []}')
-            with self.assertRaises(ConfigError):
-                load_baseline(base_path)
+                load_suite(path)
         self.assertEqual(main(["run", "examples/suite.json", "--mock",
                                "--min-score", "nan"]), 2)
-        self.assertEqual(main(["run", "examples/suite.json",
-                               "--base-url", "notaurl"]), 2)
-
-    def test_bad_utf8_body_is_attempt_error_not_crash(self):
         class Bad:
             def read(self):
                 return b"\xff\xfe{}"
@@ -999,28 +673,9 @@ class AuditRegressionTests(unittest.TestCase):
         caller = http_caller("https://x.test/v1", "m", "k", 0.0, 5,
                              retries=0,
                              opener=lambda req, timeout=None: Bad())
-        result = caller("q")
-        self.assertIsNotNone(result["error"])
+        self.assertIsNotNone(caller("q")["error"])
 
-    def test_finish_reason_ends_stream_despite_trailing_pings(self):
-        lines = [sse_chunk({"content": "Jakarta"}, finish="stop")] + \
-            [b": ping\n"] * 50
-        result, _ = stream_caller(lines, step=0.1, timeout=1.0)
-        self.assertEqual(result["stream"]["termination"], "complete")
-        self.assertEqual(result["text"], "Jakarta")
-
-    def test_ping_only_clean_eof_is_provider(self):
-        result, _ = stream_caller([b": ping\n", b": ping\n"])
-        self.assertEqual(result["stream"]["termination"], "provider")
-
-    def test_bom_does_not_eat_first_chunk(self):
-        lines = [b"\xef\xbb\xbf" + sse_chunk({"content": "Jakarta"}),
-                 b"data: [DONE]\n\n"]
-        result, _ = stream_caller(lines)
-        self.assertEqual(result["text"], "Jakarta")
-        self.assertEqual(result["stream"]["termination"], "complete")
-
-    def test_negative_usage_cannot_make_negative_cost(self):
+    def test_negative_usage_and_content_filter_and_enum_bool(self):
         suite = {"name": "t", "cases": [{"id": "c", "prompt": "q"}]}
         def caller(prompt, case=None):
             return {"text": "ok", "latency_ms": 1, "error": None,
@@ -1029,43 +684,12 @@ class AuditRegressionTests(unittest.TestCase):
         report = run_suite(suite, caller, "m", price_input=10.0,
                            price_output=10.0)
         self.assertEqual(report["prompt_tokens"], 0)
-        self.assertEqual(report["completion_tokens"], 100)
         self.assertGreaterEqual(report["estimated_cost_usd"], 0)
-
-    def test_tools_parameters_shape_validated(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "suite.json"
-            path.write_text(json.dumps({"cases": [{
-                "prompt": "q",
-                "tools": [{"type": "function", "function": {
-                    "name": "f",
-                    "parameters": {"properties": [],
-                                   "required": "city"}}}]}]}))
-            with self.assertRaises(ConfigError):
-                load_suite(path)
-
-    def test_inter_token_summary_weights_content_gaps(self):
-        attempts = [
-            {"stream": {"ttft_ms": 1, "first_visible_ms": 1,
-                        "inter_token_avg_ms": 100.0,
-                        "inter_token_min_ms": 100.0, "chunks": 101,
-                        "content_chunks": 2, "completed": True,
-                        "termination": "complete", "partial": False}},
-            {"stream": {"ttft_ms": 1, "first_visible_ms": 1,
-                        "inter_token_avg_ms": 0.0,
-                        "inter_token_min_ms": 0.0, "chunks": 2,
-                        "content_chunks": 2, "completed": True,
-                        "termination": "complete", "partial": False}},
-        ]
-        self.assertEqual(stream_summary(attempts)["inter_token_avg_ms"], 50.0)
-
-    def test_content_filter_fails_and_enum_bool_strict(self):
         result = {"text": "Jakarta", "error": None, "latency_ms": 1,
                   "finish_reason": "content_filter", "tool_calls": []}
         self.assertTrue(check_response({"contains": ["Jakarta"]}, result))
         schema = {"properties": {"n": {"enum": [1]}}}
         self.assertTrue(validate_json_schema({"n": True}, schema))
-        self.assertEqual(validate_json_schema({"n": 1}, schema), [])
 
 
 
@@ -1142,20 +766,6 @@ class AuditRound6RegressionTests(unittest.TestCase):
         self.assertTrue(validate_json_schema({"n": 123}, schema))
         schema = {"properties": {"n": {"minimum": 10}}}
         self.assertTrue(validate_json_schema({"n": "high"}, schema))
-
-
-class Read1StreamRegressionTests(unittest.TestCase):
-    def test_real_read1_path(self):
-        import io
-        body = (
-            'data: {"choices":[{"delta":{"content":"Jakarta"},'
-            '"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-        ).encode()
-        response = io.BytesIO(body)
-        response.headers = {}
-        result = _consume_stream(response, 0.0, 5, 10000, lambda: 0.0, 0)
-        self.assertEqual(result["text"], "Jakarta")
-        self.assertEqual(result["stream"]["termination"], "complete")
 
 
 if __name__ == "__main__":

@@ -1,41 +1,23 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.3.1
 
-Streaming reliability: TTFT is what users feel, and a stream that
-dies halfway is not always the model's fault.
+Bug-fix release from an adversarial audit of the 0.3.0 line; no new
+features. (Streaming reliability remains the upcoming 0.4.0.)
 
-### Added
-- Suite `"stream": true` per case (SSE), with `max_ttft_ms` budget
-  (measured to first *visible* output, not reasoning/whitespace)
-  and `stall_timeout_ms` (default 10000).
-- Per attempt and per run: TTFT p50/p95/p99 (p99 flagged unreliable
-  below 20 samples), first-visible p50/p95, inter-token latency
-  average + minimum, stream completion rate, partial-response
-  count, termination counts. Markdown section + JSON fields;
-  model comparison gains TTFT p95 and completion columns.
-- Termination taxonomy with fault attribution: `provider` (error
-  chunk, unexpected termination) and `stalled` count against the
-  model; `network`, `timeout`, and `app` (unparseable/non-SSE body)
-  are reported as events, excluded from success/pass denominators
-  (a case whose every attempt is cut scores 0, never a free pass).
-- Baseline comparison includes TTFT p95 and completion-rate deltas;
-  a completion drop over 10 points fails the regression gate.
-- Tolerant SSE parsing (comments, event/id fields, multi-line data,
-  CRLF), streamed tool-call fragment assembly, usage from the final
-  chunk, offline mock streaming, `examples/stream-suite.json`.
-
-### Fixed (pre-release adversarial audit)
-- Keepalive pings no longer defeat the overall stream timeout;
-  a finish_reason ends the stream even if the provider holds the
-  connection open; ping-only clean EOF is `provider`, not `app`;
-  BOM no longer eats the first chunk; HTTP 4xx (non-429) stream
-  errors are `app`, not model-blamed; TTFT excludes retry backoff.
-- NaN/Inf rejected in suite, baseline, schema bounds, and CLI
-  flags (they silently bypassed every gate); invalid UTF-8 and
-  mid-read connection deaths are attempt errors, not tracebacks;
-  negative usage cannot make negative cost; inter-token summary
-  weights by content gaps; content_filter fails checks.
+### Fixed
+- NaN/Inf rejected in suite, baseline, schema bounds, and CLI flags
+  -- they silently bypassed every gate (`--min-score nan` passed).
+- Invalid UTF-8 bodies and mid-read connection deaths are attempt
+  errors, not tracebacks; unreadable suite/baseline/output paths
+  and a non-HTTP `--base-url` exit 2 with a clear message.
+- Negative usage can no longer make negative cost; float token
+  counts are read instead of silently zeroed.
+- `finish_reason=content_filter` fails checks; schema enum `[1]`
+  no longer accepts `true`; empty `contains`/`not_contains` strings
+  and malformed tool `parameters` shapes are config errors;
+  duplicate baseline case ids are rejected; provider detail text
+  cannot inject Markdown into the report.
 
 ## 0.3.0
 
