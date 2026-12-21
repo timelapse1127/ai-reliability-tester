@@ -1094,7 +1094,12 @@ def check_tool_calls(
                 "but the model called no tool"
             )
         elif expected in names:
-            extra = [n for n in names if n in declared][1:] if names.count(expected) else []
+            extra = [n for n in names if n in declared and n != expected]
+            if names.count(expected) > 1:
+                failures.append(
+                    f"tool-call extra-tool: expected exactly one call "
+                    f"to {expected!r}, got {names.count(expected)}"
+                )
             if extra:
                 failures.append(
                     f"tool-call extra-tool: expected only {expected!r}, "
