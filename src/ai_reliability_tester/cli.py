@@ -876,6 +876,13 @@ def _consume_stream(
             if not line:
                 return
             last_byte_at = clock()
+            if last_byte_at - start > timeout:
+                # Keepalive/comment lines never reach the data loop,
+                # so the overall budget must be enforced here too,
+                # or a pinging-but-silent provider hangs forever.
+                raise TimeoutError(
+                    f"overall timeout {timeout}s exceeded mid-stream"
+                )
             raw_lines += 1
             yield line
 

@@ -760,6 +760,13 @@ class StreamHttpTests(unittest.TestCase):
         # Auth failure is the caller's config: attempt not failed.
         self.assertEqual(check_response(STREAM_CASE, result), [])
 
+    def test_keepalive_pings_do_not_defeat_overall_timeout(self):
+        # 100 ping lines at 0.1s each = 10s of keepalives, no data.
+        # Overall timeout is 1s: must end as timeout, not hang or app.
+        lines = [b": ping\n"] * 100
+        result, _ = stream_caller(lines, step=0.1, timeout=1.0)
+        self.assertEqual(result["stream"]["termination"], "timeout")
+
     def test_unexpected_termination_is_provider_and_partial(self):
         lines = [sse_chunk({"content": "Jak"})]
         result, _ = stream_caller(lines)
