@@ -197,7 +197,9 @@ Per case and per run you get TTFT p50/p95/p99 (p99 is flagged
 unreliable below 20 samples — with a handful of repeats it is
 noise), first-visible-output p50/p95 (reasoning tokens and leading
 whitespace are not "visible"), inter-token latency average and
-minimum, stream completion rate, and partial-response counts.
+minimum (measured between content chunks — providers may batch
+several tokens per chunk, so treat it as inter-chunk latency),
+stream completion rate, and partial-response counts.
 
 Every stream that does not finish cleanly is classified, because
 *why* it died decides whose fault it is:
@@ -210,6 +212,14 @@ Every stream that does not finish cleanly is classified, because
 | `network` | Connection died mid-stream | no |
 | `timeout` | Your overall `--timeout` budget ran out | no |
 | `app` | Body was not parseable SSE | no |
+
+The provider/network line is drawn at how the connection ended:
+a clean close with neither `[DONE]` nor a finish reason is the
+provider ending the stream early (`provider`); a connection that
+dies abruptly mid-stream (reset, incomplete read) is `network`.
+An HTTP error before streaming starts is `provider` for 429/5xx
+and `app` for other 4xx (auth, unknown model, bad request — your
+configuration, not the model).
 
 Network/timeout/app terminations still lower the completion rate
 and appear in the report, but they never dent the success or pass

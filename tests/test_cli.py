@@ -746,6 +746,20 @@ class StreamHttpTests(unittest.TestCase):
         self.assertEqual(result["usage"]["total_tokens"], 5)
         self.assertEqual(check_response(STREAM_CASE, result), [])
 
+    def test_stream_http_4xx_is_app_not_model_blamed(self):
+        def opener(request, timeout=None):
+            raise http_error(401, "bad key")
+
+        caller = http_caller("https://x.test/v1", "m", "k", 0.0, 60.0,
+                             retries=0, opener=opener)
+        result = caller("Capital?", dict(STREAM_CASE))
+        self.assertEqual(result["stream"]["termination"], "app")
+        failures, events = check_stream(STREAM_CASE, result)
+        self.assertEqual(failures, [])
+        self.assertTrue(any("app" in e for e in events))
+        # Auth failure is the caller's config: attempt not failed.
+        self.assertEqual(check_response(STREAM_CASE, result), [])
+
     def test_unexpected_termination_is_provider_and_partial(self):
         lines = [sse_chunk({"content": "Jak"})]
         result, _ = stream_caller(lines)

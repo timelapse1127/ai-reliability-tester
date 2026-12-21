@@ -724,8 +724,16 @@ def http_caller(
                 result = _error_result(start, _http_error_message(exc), attempt, clock)
                 if streaming:
                     collector = _StreamCollector(start)
+                    # 429/5xx are the provider's side; other 4xx
+                    # (auth, unknown model, bad request) are the
+                    # caller's configuration, not the model.
+                    category = (
+                        "provider"
+                        if exc.code == 429 or exc.code >= 500
+                        else "app"
+                    )
                     result["stream"] = collector.metrics(
-                        "provider", _http_error_message(exc)
+                        category, _http_error_message(exc)
                     )
                 return result
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
