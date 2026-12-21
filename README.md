@@ -7,7 +7,7 @@ repeatedly and scores what developers actually need before shipping:
 
 - **Success rate** — does the endpoint answer at all, every time?
   HTTP 429/5xx are retried with backoff, and the retry count is reported,
-  so rate limiting shows up in the score instead of hiding.
+  so rate limiting shows up in the report and in latency instead of hiding.
 - **Check pass rate** — does the answer obey your rules? Required text,
   forbidden text, regex, valid JSON, a lite JSON schema (required keys,
   types, enums, patterns, numeric bounds), truncation detection
@@ -40,7 +40,8 @@ flaky. **Zero dependencies** — Python 3.10+ standard library only.
 
 ```bash
 pip install .
-airt run examples/suite.json --mock
+airt init suite.json   # or use examples/suite.json from a repo checkout
+airt run suite.json --mock
 ```
 
 ```text
@@ -48,7 +49,7 @@ airt run examples/suite.json --mock
 
 **Overall score: 100.0/100 (grade A)**
 
-Tokens: 144 (prompt 99, completion 45) · Estimated cost: $0.000000 · Retries: 0
+Tokens: 183 (prompt 135, completion 48) · Estimated cost: $0.000000 · Retries: 0
 
 | Case | Score | Pass | Success | Consistency | p50 | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -275,7 +276,7 @@ count toward latency, and the retry total is in every report.
 ## Scoring
 
 Per case: `40% success + 40% checks passed + 20% consistency`
-(consistency excluded when `expect_consistency` is `false`).
+(with `expect_consistency: false` it is `50% success + 50% checks`).
 Overall score is the mean of case scores. Grades: A ≥ 90, B ≥ 80,
 C ≥ 70, D ≥ 60, F below that.
 

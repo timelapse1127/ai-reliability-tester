@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import gzip
 import http.client
 import inspect
 import json
@@ -23,9 +24,12 @@ import random
 import re
 import statistics
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -129,7 +133,7 @@ FUNCTION_KEYS = {"name", "description", "parameters", "strict"}
 # names its category so reports can count them.
 TOOL_FAILURE_CATEGORIES = (
     "no-call", "wrong-tool", "hallucinated-tool", "bad-args",
-    "over-trigger", "wrong-finish-reason",
+    "over-trigger", "extra-tool", "wrong-finish-reason",
 )
 SCHEMA_KEYS = {"required", "properties", "additional_properties"}
 PROPERTY_KEYS = {"type", "enum", "pattern", "minimum", "maximum"}
@@ -138,7 +142,7 @@ SCHEMA_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
 
 def _is_number(value: Any) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+            and (isinstance(value, int) or math.isfinite(value)))
 
 
 def _validate_schema(schema: Any, where: str, label: str = "json_schema") -> None:
@@ -171,7 +175,7 @@ def _validate_property(key: str, spec: Any, where: str, label: str = "json_schem
         raise ConfigError(
             f'{where}: unknown key(s) {sorted(unknown)} in {label} property "{key}"'
         )
-    if "type" in spec and spec["type"] not in SCHEMA_TYPES:
+    if "type" in spec and not (isinstance(spec["type"], str) and spec["type"] in SCHEMA_TYPES):
         raise ConfigError(
             f'{where}: {label} property "{key}" has unknown type {spec["type"]!r}'
         )
@@ -246,7 +250,11 @@ def _validate_tools(case: dict[str, Any], where: str) -> None:
                 if not isinstance(parameters, dict):
                     raise ConfigError(f'{where}: tool "{name}" parameters must be an object')
                 properties = parameters.get("properties", {})
-                if not isinstance(properties, dict):
+                if not isinstance(properties, dict) or not all(
+                    isinstance(v, dict)
+                    and ("enum" not in v or isinstance(v["enum"], list))
+                    for v in properties.values()
+                ):
                     raise ConfigError(
                         f'{where}: tool "{name}" parameters.properties must be an object'
                     )
@@ -313,6 +321,11 @@ def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
     repeat = case.get("repeat", 1)
     if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
         raise ConfigError(f'{where}: "repeat" must be a positive integer')
+    if repeat > 1000:
+        raise ConfigError(
+            f'{where}: "repeat" must be <= 1000 (each repeat is a real '
+            "request; a typo here hangs CI and bills the endpoint)"
+        )
     for field in ("contains", "not_contains"):
         value = case.get(field, [])
         if not isinstance(value, list) or not all(
@@ -320,8 +333,8 @@ def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
         ):
             raise ConfigError(f'{where}: "{field}" must be a list of non-empty strings')
     if "regex" in case:
-        if not isinstance(case["regex"], str):
-            raise ConfigError(f'{where}: "regex" must be a string')
+        if not isinstance(case["regex"], str) or not case["regex"]:
+            raise ConfigError(f'{where}: "regex" must be a non-empty string')
         try:
             re.compile(case["regex"])
         except re.error as exc:
@@ -344,20 +357,60 @@ def _validate_case(case: Any, index: int, seen_ids: set[str]) -> None:
                     f'{where}: "{field}" requires "stream": true'
                 )
             value = case[field]
-            if not _is_number(value) or value <= 0:
-                raise ConfigError(f'{where}: "{field}" must be a positive number')
+            if not _is_number(value) or value <= 0 or value > 600_000:
+                raise ConfigError(
+                    f'{where}: "{field}" must be a positive number <= 600000'
+                )
     _validate_tools(case, where)
+
+
+def _loads_no_dupes(text: str) -> Any:
+    def hook(pairs: list) -> dict:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+
+    def reject_constant(name: str) -> Any:
+        raise ValueError(f"invalid JSON constant: {name}")
+
+    return json.loads(
+        text, object_pairs_hook=hook, parse_constant=reject_constant
+    )
+
+
+def _read_input_file(path: str | Path, label: str) -> str:
+    target = Path(path)
+    if target.exists() and not target.is_file():
+        raise ConfigError(f"{label} is not a regular file: {path}")
+    return target.read_text(encoding="utf-8-sig")
 
 
 def load_suite(path: str | Path) -> dict[str, Any]:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = _loads_no_dupes(_read_input_file(path, "suite file"))
     except FileNotFoundError as exc:
         raise ConfigError(f"suite file not found: {path}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, RecursionError) as exc:
         raise ConfigError(f"cannot read suite file {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise ConfigError(f"suite file is not valid JSON: {exc}") from exc
+    def _finite(value: Any) -> bool:
+        stack = [value]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, float) and not math.isfinite(node):
+                return False
+            if isinstance(node, dict):
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+        return True
+
+    if not _finite(data):
+        raise ConfigError("suite contains a non-finite number (NaN/Infinity)")
     if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
         raise ConfigError('suite must be a JSON object with a "cases" list')
     unknown = set(data) - {"name", "cases"}
@@ -390,7 +443,8 @@ def _mock_tool_arguments(function: dict[str, Any], prompt: str) -> dict[str, Any
             if kind == "string":
                 arguments[key] = "Jakarta" if "jakarta" in prompt.lower() else "example"
             elif kind in ("number", "integer"):
-                arguments[key] = 1
+                minimum = spec.get("minimum")
+                arguments[key] = minimum if _is_number(minimum) else 1
             elif kind == "boolean":
                 arguments[key] = True
             elif kind == "array":
@@ -494,23 +548,42 @@ def _extract_text(content: Any) -> str:
     return ""
 
 
-def _http_error_message(exc: urllib.error.HTTPError) -> str:
+def _http_error_message(exc: urllib.error.HTTPError, timeout: float = 5) -> str:
+    message = ""
+    _watchdog = _socket_watchdog(
+        type("R", (), {"fp": exc.fp})(), min(5.0, timeout)
+    ) if getattr(exc, "fp", None) is not None else None
     try:
-        raw = exc.read().decode("utf-8", errors="replace")
-    except Exception:
-        raw = ""
-    message = raw.strip()
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            err = parsed.get("error")
-            if isinstance(err, dict) and err.get("message"):
-                message = str(err["message"])
+        chunks: list[bytes] = []
+        total = 0
+        deadline = time.perf_counter() + min(5.0, timeout)
+        while total <= 65536 and time.perf_counter() < deadline:
+            try:
+                exc.fp.fp.raw._sock.settimeout(  # type: ignore[attr-defined]
+                    max(0.05, deadline - time.perf_counter())
+                )
+            except Exception:
+                pass
+            chunk = exc.read1(8192) if hasattr(exc, "read1") else exc.read(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+            err = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err, dict):
+                message = str(err.get("message") or "")
             elif isinstance(err, str):
                 message = err
-    except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            message = raw.strip()
+    except Exception:
         pass
-    suffix = f": {message[:200]}" if message else ""
+    if _watchdog is not None:
+        _watchdog.cancel()
+    suffix = f": {message}" if message else ""
     return f"HTTP {exc.code}{suffix}"
 
 
@@ -577,7 +650,7 @@ class _StreamCollector:
             return
         try:
             chunk = json.loads(data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError):
             self.parse_errors += 1
             return
         if not isinstance(chunk, dict):
@@ -591,7 +664,7 @@ class _StreamCollector:
             else:
                 self.provider_error = str(error)
             return
-        if isinstance(chunk.get("usage"), dict):
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
             self.usage = chunk["usage"]
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -667,6 +740,233 @@ class _StreamCollector:
         }
 
 
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects without leaking the API key: Authorization
+    is stripped when the host changes or the scheme downgrades
+    https->http, and 307/308 keep the POST body intact."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code in (307, 308):
+            new = urllib.request.Request(
+                newurl, data=req.data, headers={k: v for k, v in req.header_items() if k.lower() != "host"},
+                method=req.get_method(),
+            )
+        else:
+            new = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new is None:
+                return None
+        old = urllib.parse.urlparse(req.full_url)
+        target = urllib.parse.urlparse(newurl)
+        if target.scheme.lower() not in ("http", "https"):
+            return None
+        if old.netloc != target.netloc or (
+            old.scheme == "https" and target.scheme == "http"
+        ):
+            new.remove_header("Authorization")
+        return new
+
+
+def _default_opener(request: Any, timeout: float) -> Any:
+    """Open with a total deadline for the header phase: socket
+    timeout alone is per-recv, so a header drip could hang past
+    the configured timeout."""
+    opener = urllib.request.build_opener(_RedirectHandler())
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["response"] = opener.open(request, timeout=timeout)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(
+            f"overall timeout {timeout}s exceeded waiting for headers"
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["response"]
+
+
+def _socket_watchdog(response: Any, seconds: float) -> Any:
+    """Close the socket at an absolute deadline. Per-recv socket
+    timeouts reset on every dripped byte, so chunked-framing drip
+    (chunk-size line / trailer) would otherwise hang forever
+    inside http.client's internal readline."""
+    sock = None
+    for candidate in (
+        lambda: response.fp.raw._sock,
+        lambda: response.fp.fp.raw._sock,
+    ):
+        try:
+            sock = candidate()  # type: ignore[operator]
+            break
+        except Exception:
+            continue
+    if sock is None:
+        return None
+    def _shutdown(sock: Any) -> None:
+        try:
+            sock.shutdown(2)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    timer = threading.Timer(max(0.05, seconds), lambda: _shutdown(sock))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+def _read_body(response: Any, deadline: float,
+               clock: Callable[[], float]) -> bytes:
+    """Read a response body under a total deadline (socket timeout
+    alone is per-recv, so a dripping body could hang forever) and
+    a size cap; decompress gzip when the server used it."""
+    chunks: list[bytes] = []
+    total = 0
+    _watchdog = _socket_watchdog(response, deadline - clock())
+    try:
+        return _read_body_inner(response, deadline, clock, chunks, total)
+    finally:
+        if _watchdog is not None:
+            _watchdog.cancel()
+
+
+def _read_body_inner(response: Any, deadline: float,
+                     clock: Callable[[], float],
+                     chunks: list, total: int) -> bytes:
+    while True:
+        if clock() > deadline:
+            raise TimeoutError("overall timeout exceeded reading body")
+        try:
+            sock = response.fp.raw._sock  # type: ignore[attr-defined]
+            sock.settimeout(max(0.05, deadline - clock()))
+        except Exception:
+            pass
+        if hasattr(response, "read1"):
+            chunk = response.read1(65536)
+        else:
+            chunk = response.read()
+            chunks.append(chunk)
+            break
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > 32 * 1024 * 1024:
+            raise ValueError("response body exceeds 32 MiB cap")
+        chunks.append(chunk)
+    body = b"".join(chunks)
+    headers_cl = getattr(response, "headers", None)
+    if headers_cl is not None and "chunked" not in (
+        headers_cl.get("Transfer-Encoding", "") or ""
+    ).lower():
+        declared = headers_cl.get("Content-Length")
+        if declared is not None:
+            try:
+                if len(body) < int(declared):
+                    raise ConnectionError(
+                        "connection closed before Content-Length bytes arrived"
+                    )
+            except ValueError:
+                pass
+    encoding = ""
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        encoding = headers.get("Content-Encoding", "") or ""
+    if "gzip" in encoding.lower():
+        decompressor = zlib.decompressobj(wbits=31)
+        try:
+            parts = [decompressor.decompress(body, 32 * 1024 * 1024 + 1)]
+            total_out = len(parts[0])
+            members = 0
+            while decompressor.unconsumed_tail or decompressor.unused_data:
+                if total_out > 32 * 1024 * 1024:
+                    break
+                if clock() > deadline:
+                    raise TimeoutError("overall timeout exceeded reading body")
+                members += 1
+                if members > 1000:
+                    raise ValueError("too many gzip members")
+                rest = decompressor.unconsumed_tail or decompressor.unused_data
+                if decompressor.unused_data:
+                    decompressor = zlib.decompressobj(wbits=31)
+                part = decompressor.decompress(
+                    rest, 32 * 1024 * 1024 + 1 - total_out
+                )
+                parts.append(part)
+                total_out += len(part)
+            body = b"".join(parts)
+        except zlib.error as exc:
+            raise ValueError(f"corrupt gzip body: {exc}") from exc
+        if len(body) > 32 * 1024 * 1024:
+            raise ValueError("decompressed body exceeds 32 MiB cap")
+        if not decompressor.eof:
+            raise ValueError("truncated gzip body")
+    return body
+
+
+def _scrub_result(result: dict[str, Any], scrub: Callable[[str], str]) -> dict[str, Any]:
+    """Scrub the API key from every string in the result, however
+    nested (usage notes, stream detail, dict tool arguments)."""
+    if not isinstance(result.get("usage"), dict):
+        result["usage"] = None
+    if isinstance(result.get("usage"), dict):
+        result["usage"] = {
+            k: v for k, v in result["usage"].items()
+            if k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            and _is_number(v)
+        } or None
+    if isinstance(result.get("error"), str):
+        result["error"] = scrub(result["error"])[:500]
+    if isinstance(result.get("finish_reason"), str):
+        result["finish_reason"] = scrub(result["finish_reason"])[:100]
+    elif result.get("finish_reason") is not None:
+        result["finish_reason"] = scrub(str(result["finish_reason"]))[:100]
+    for call in result.get("tool_calls") or []:
+        if isinstance(call, dict):
+            for key in ("name", "arguments"):
+                if isinstance(call.get(key), str):
+                    call[key] = scrub(call[key])[:10000]
+                elif call.get(key) is not None and key == "name":
+                    call[key] = scrub(str(call[key]))[:100]
+                elif call.get(key) is not None:
+                    rendered = json.dumps(
+                        call[key], sort_keys=True, default=str
+                    )
+                    if len(rendered) > 10000:
+                        call[key] = scrub(rendered)[:10000]
+    if isinstance(result.get("tool_calls"), list):
+        result["tool_calls"] = result["tool_calls"][:100]
+    stream = result.get("stream")
+    if isinstance(stream, dict) and isinstance(stream.get("detail"), str):
+        stream["detail"] = scrub(stream["detail"])[:500]
+    stack: list[tuple[Any, int]] = [(result, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            for key in list(node.keys()):
+                if isinstance(key, str) and scrub(key) != key:
+                    node[scrub(key)] = node.pop(key)
+            for key, value in list(node.items()):
+                if isinstance(value, str):
+                    node[key] = scrub(value)
+                elif isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                if isinstance(value, str):
+                    node[index] = scrub(value)
+                elif isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+    return result
+
+
 def http_caller(
     base_url: str,
     model: str,
@@ -676,7 +976,7 @@ def http_caller(
     retries: int = 2,
     retry_base_delay: float = 0.5,
     sleep: Callable[[float], None] = time.sleep,
-    opener: Callable[..., Any] = urllib.request.urlopen,
+    opener: Callable[..., Any] = _default_opener,
     clock: Callable[[], float] = time.perf_counter,
 ) -> Caller:
     """Caller for an OpenAI-compatible endpoint.
@@ -691,6 +991,11 @@ def http_caller(
     are injectable for tests.
     """
     url = base_url.rstrip("/") + "/chat/completions"
+
+    def scrub(text: str) -> str:
+        # A provider may echo the key back in an error body; it must
+        # never land in a report file.
+        return text.replace(api_key, "[redacted]") if len(api_key) >= 8 else text
 
     def call(
         prompt: str, case: dict[str, Any] | None = None
@@ -727,26 +1032,39 @@ def http_caller(
             # For streams the socket timeout is the stall limit, so a
             # silent provider surfaces as a stall instead of hanging
             # until the overall timeout.
-            socket_timeout = min(timeout, stall_ms / 1000) if streaming else timeout
+            socket_timeout = timeout
             try:
                 with opener(request, timeout=socket_timeout) as response:
                     if streaming:
-                        return _consume_stream(
+                        return _scrub_result(_consume_stream(
                             response, start, timeout, stall_ms, clock, attempt,
-                            ttft_start=attempt_start,
-                        )
-                    body = json.loads(response.read().decode("utf-8"))
+                            ttft_start=attempt_start, scrub=scrub,
+                        ), scrub)
+                    body = json.loads(
+                        _read_body(response, start + timeout, clock)
+                        .decode("utf-8")
+                    )
                 break
             except urllib.error.HTTPError as exc:
                 retryable = exc.code == 429 or exc.code >= 500
                 if retryable and attempt < retries:
-                    delay = retry_base_delay * (2**attempt)
-                    delay += random.uniform(0, retry_base_delay * 0.25)
+                    delay = min(retry_base_delay * (2 ** min(attempt, 30)), 30.0)
+                    retry_after = (exc.headers.get("Retry-After")
+                                   if exc.headers else None)
+                    if retry_after:
+                        try:
+                            delay = max(delay, min(float(retry_after), 60.0))
+                        except ValueError:
+                            pass
+                    delay = min(
+                        delay + random.uniform(0, retry_base_delay * 0.25),
+                        60.0,
+                    )
                     sleep(delay)
                     attempt += 1
                     continue
-                message = _http_error_message(exc)
-                result = _error_result(start, message, attempt, clock)
+                message = _http_error_message(exc, timeout)
+                result = _error_result(start, scrub(message), attempt, clock)
                 if streaming:
                     collector = _StreamCollector(start)
                     # 429/5xx are the provider's side; other 4xx
@@ -757,21 +1075,22 @@ def http_caller(
                         if exc.code == 429 or exc.code >= 500
                         else "app"
                     )
-                    result["stream"] = collector.metrics(category, message)
-                return result
+                    result["stream"] = collector.metrics(category, scrub(message))
+                return _scrub_result(result, scrub)
             except (
                 urllib.error.URLError, TimeoutError, json.JSONDecodeError,
                 UnicodeDecodeError, OSError, http.client.HTTPException,
+                ValueError, RecursionError,
             ) as exc:
-                result = _error_result(start, str(exc), attempt, clock)
+                result = _error_result(start, scrub(str(exc)), attempt, clock)
                 if streaming:
                     collector = _StreamCollector(start)
                     category = (
                         "timeout" if isinstance(exc, TimeoutError) else "network"
                     )
-                    result["stream"] = collector.metrics(category, str(exc))
-                return result
-        return _success_result(start, body, attempt, clock)
+                    result["stream"] = collector.metrics(category, scrub(str(exc)))
+                return _scrub_result(result, scrub)
+        return _scrub_result(_success_result(start, body, attempt, clock), scrub)
 
     return call
 
@@ -841,6 +1160,12 @@ def _success_result(
         return _error_result(
             start, "unexpected response shape (not an object)", retries, clock
         )
+    if isinstance(body.get("error"), (dict, str)) and not body.get("choices"):
+        err = body["error"]
+        message = err.get("message") if isinstance(err, dict) else err
+        return _error_result(
+            start, f"provider error: {message}", retries, clock
+        )
     try:
         choice = body["choices"][0]
         message = choice["message"]
@@ -880,74 +1205,241 @@ def _consume_stream(
     clock: Callable[[], float],
     retries: int,
     ttft_start: float | None = None,
+    scrub: Callable[[str], str] = lambda text: text,
 ) -> dict[str, Any]:
     """Read one SSE response, classifying how it ended.
 
-    complete: [DONE] or a finish_reason arrived. provider: an error
-    chunk, or the stream ended with neither (unexpected termination).
-    stalled: no bytes for stall_ms. timeout: overall budget spent.
-    network: connection died mid-stream. app: bytes arrived but none
-    parsed as a chat chunk (our parser / a non-SSE body).
+    complete: [DONE] or a finish_reason arrived (then a short grace
+    window collects the trailing usage chunk OpenAI sends after
+    finish). provider: an error chunk, or the stream ended with
+    neither. stalled: no bytes for stall_ms. timeout: overall
+    budget spent. network: connection died. app: not parseable SSE.
+    Deadlines are enforced per byte-chunk, so a drip without
+    newlines cannot hang past the overall timeout or stall limit.
     """
-    # TTFT is measured from the final attempt's start, so retry
-    # backoff does not masquerade as slow first token; overall
-    # timeout and latency still count from the first attempt.
+    _watchdog = _socket_watchdog(response, start + timeout - clock())
     collector = _StreamCollector(start if ttft_start is None else ttft_start)
     termination: str | None = None
     detail: str | None = None
-    last_byte_at = start
-    raw_lines = 0
+    last_byte_at = clock()
     content_lines = 0
     data_events = 0
+    total_bytes = 0
+    wire_bytes = 0
+    grace_deadline: float | None = None
 
-    def timed_lines() -> Any:
-        nonlocal last_byte_at, raw_lines, content_lines
-        while True:
-            line = response.readline()
-            if not line:
-                return
-            last_byte_at = clock()
-            if last_byte_at - start > timeout:
-                # Keepalive/comment lines never reach the data loop,
-                # so the overall budget must be enforced here too,
-                # or a pinging-but-silent provider hangs forever.
-                raise TimeoutError(
-                    f"overall timeout {timeout}s exceeded mid-stream"
-                )
-            raw_lines += 1
-            text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-            if text.strip() and not text.lstrip("\ufeff").startswith(":"):
-                content_lines += 1
-            yield line
+    headers = getattr(response, "headers", None)
+    encoding = (headers.get("Content-Encoding", "") or "") if headers else ""
+    declared_length = None
+    if headers is not None and "chunked" not in (
+        headers.get("Transfer-Encoding", "") or ""
+    ).lower():
+        try:
+            declared_length = int(headers.get("Content-Length"))
+        except (TypeError, ValueError):
+            declared_length = None
+    decompressor = (
+        zlib.decompressobj(wbits=31) if "gzip" in encoding.lower() else None
+    )
+
+    def _set_socket_timeout(seconds: float) -> None:
+        try:
+            sock = response.fp.raw._sock  # type: ignore[attr-defined]
+            sock.settimeout(max(0.05, seconds))
+        except Exception:
+            pass
+
+    def raw_chunks() -> Any:
+        nonlocal decompressor, wire_bytes
+        if hasattr(response, "read1"):
+            while True:
+                if grace_deadline is not None:
+                    _set_socket_timeout(grace_deadline - clock())
+                else:
+                    _set_socket_timeout(
+                        min(stall_ms / 1000, start + timeout - clock())
+                    )
+                chunk = response.read1(65536)
+                wire_bytes += len(chunk)
+                if not chunk:
+                    if decompressor is not None:
+                        tail = decompressor.flush()
+                        if tail:
+                            yield tail
+                    return
+                if decompressor is not None:
+                    pending = chunk
+                    produced = False
+                    while pending:
+                        out = decompressor.decompress(pending, 1024 * 1024)
+                        pending = decompressor.unconsumed_tail
+                        if decompressor.unused_data:
+                            pending = decompressor.unused_data + pending
+                            decompressor = zlib.decompressobj(wbits=31)
+                        if out:
+                            produced = True
+                            yield out
+                    if not produced:
+                        if wire_bytes > 64 * 1024 * 1024:
+                            raise ValueError("stream wire bytes exceed 64 MiB cap")
+                        if clock() - start > timeout:
+                            raise TimeoutError(
+                                f"overall timeout {timeout}s exceeded mid-stream"
+                            )
+                        continue
+                    continue
+                yield chunk
+        else:
+            while True:
+                line = response.readline()
+                if not line:
+                    return
+                yield line if isinstance(line, bytes) else str(line).encode()
+
+    buffer = b""
+    data_lines: list[str] = []
+
+    def dispatch() -> bool:
+        """Feed one pending SSE event; True when consumption ends."""
+        nonlocal data_events, termination, detail, grace_deadline
+        if not data_lines:
+            return False
+        data = "\n".join(data_lines)
+        data_lines.clear()
+        data_events += 1
+        if grace_deadline is not None:
+            # Post-finish grace: only usage / [DONE] count now.
+            if data.strip() == "[DONE]":
+                collector.done = True
+                return True
+            try:
+                chunk = json.loads(data)
+            except (ValueError, RecursionError):
+                return False
+            if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+                if chunk["usage"]:
+                    collector.usage = chunk["usage"]
+            return False
+        collector.feed(data, clock())
+        if collector.provider_error:
+            termination, detail = "provider", collector.provider_error
+            return True
+        if collector.done:
+            return True
+        if collector.finish_reason:
+            grace_deadline = min(clock() + min(2.0, stall_ms / 1000), start + timeout)
+        return False
+
+    def handle_line(raw: bytes) -> bool:
+        nonlocal content_lines
+        line = raw.decode("utf-8", errors="replace")
+        line = line.lstrip("\ufeff").rstrip("\r\n")
+        if not line:
+            return dispatch()
+        if line.startswith(":"):
+            return False
+        content_lines += 1
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            data_lines.append(value)
+        return False
 
     try:
-        for data in iter_sse_data(timed_lines()):
-            data_events += 1
-            collector.feed(data, clock())
-            if collector.provider_error:
-                termination, detail = "provider", collector.provider_error
+        done_reading = False
+        for chunk in raw_chunks():
+            now = clock()
+            last_byte_at = now
+            total_bytes += len(chunk)
+            if wire_bytes > 64 * 1024 * 1024:
+                termination = "app"
+                detail = "stream wire bytes exceed 64 MiB cap"
                 break
-            if clock() - start > timeout:
+            if total_bytes > 32 * 1024 * 1024:
+                termination = "app"
+                detail = "stream exceeds 32 MiB cap"
+                break
+            if grace_deadline is not None and now > grace_deadline:
+                break
+            if grace_deadline is None and now - start > timeout:
                 termination = "timeout"
                 detail = f"overall timeout {timeout}s exceeded mid-stream"
                 break
-            if collector.done or collector.finish_reason:
-                # A finish_reason ends the completion even if the
-                # provider holds the connection open afterwards;
-                # trailing pings/errors/content are not the answer.
+            buffer += chunk
+            if buffer.endswith(b"\r"):
+                buffer, held = buffer[:-1], b"\r"
+            else:
+                held = b""
+            buffer = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            buffer += held
+            if b"\n" in buffer:
+                lines = buffer.split(b"\n")
+                buffer = lines.pop()
+                for raw_line in lines:
+                    if grace_deadline is None and clock() - start > timeout:
+                        termination = "timeout"
+                        detail = f"overall timeout {timeout}s exceeded mid-stream"
+                        done_reading = True
+                        break
+                    if handle_line(raw_line):
+                        done_reading = True
+                        break
+                    if data_lines and grace_deadline is None:
+                        last = data_lines[-1]
+                        pending = "\n".join(data_lines)
+                        parses = False
+                        try:
+                            json.loads(pending)
+                            parses = True
+                        except (ValueError, RecursionError):
+                            pass
+                        if last.strip() == "[DONE]" or (
+                            parses and '"finish_reason"' in pending
+                            and '"finish_reason": null' not in pending
+                            and '"finish_reason":null' not in pending
+                        ):
+                            if dispatch():
+                                done_reading = True
+                                break
+            if done_reading:
                 break
-    except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        else:
+            if buffer:
+                handle_line(buffer)
+            dispatch()
+    except (TimeoutError, OSError, http.client.HTTPException,
+            EOFError, ValueError, zlib.error) as exc:
+        # Flush a pending event (finish/[DONE]/error without the
+        # trailing blank line) before classifying the ending.
+        if termination is None and buffer:
+            handle_line(buffer)
+            buffer = b""
+        if termination is None:
+            dispatch()
         now = clock()
-        if isinstance(exc, TimeoutError) and now - start >= timeout:
+        if collector.provider_error:
+            termination, detail = "provider", collector.provider_error
+        elif collector.done or collector.finish_reason:
+            termination = None  # resolved as complete below
+        elif isinstance(exc, TimeoutError) and now - start >= timeout:
             termination = "timeout"
             detail = f"overall timeout {timeout}s exceeded"
-        elif isinstance(exc, TimeoutError) and (now - last_byte_at) * 1000 >= stall_ms * 0.9:
+        elif isinstance(exc, TimeoutError) and \
+                (now - last_byte_at) * 1000 >= stall_ms * 0.9:
             termination = "stalled"
             detail = f"no stream bytes for {stall_ms:.0f}ms"
         elif isinstance(exc, TimeoutError):
             termination, detail = "timeout", str(exc) or "timed out"
+        elif isinstance(exc, (EOFError, ValueError)):
+            termination, detail = "app", f"unreadable stream body: {exc}"
         else:
             termination, detail = "network", str(exc)
+    if termination is None and declared_length is not None \
+            and wire_bytes < declared_length \
+            and not (collector.done or collector.finish_reason):
+        termination = "network"
+        detail = "connection closed before Content-Length bytes arrived"
     if termination is None:
         if collector.done or collector.finish_reason:
             termination = "complete"
@@ -966,26 +1458,34 @@ def _consume_stream(
         else:
             termination = "provider"
             detail = "stream ended without [DONE] or finish_reason (unexpected termination)"
+    if _watchdog is not None:
+        _watchdog.cancel()
+    detail = scrub(detail)[:500] if detail else detail
     metrics = collector.metrics(termination, detail)
     error = None
     if termination != "complete":
         error = f"stream {termination}: {detail}" if detail else f"stream {termination}"
     return {
-        "text": collector.text,
-        "tool_calls": collector.tool_calls,
+        "text": scrub(collector.text),
+        "tool_calls": [
+            {"name": scrub(c["name"]) if c["name"] else None,
+             "arguments": scrub(c["arguments"])}
+            for c in collector.tool_calls
+        ],
         "stream": metrics,
         "latency_ms": round((clock() - start) * 1000, 2),
         "usage": collector.usage,
-        "error": error,
+        "error": scrub(error) if error else None,
         "finish_reason": collector.finish_reason,
         "retries": retries,
     }
-
 
 def _type_name(value: Any) -> str:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float) and value.is_integer():
         return "integer"
     if isinstance(value, float):
         return "number"
@@ -1021,7 +1521,9 @@ def validate_json_schema(data: Any, schema: dict[str, Any]) -> list[str]:
         if key not in data:
             continue
         value = data[key]
-        if "type" in spec and not _type_matches(value, spec["type"]):
+        if "type" in spec and not (
+            isinstance(spec["type"], str) and _type_matches(value, spec["type"])
+        ):
             failures.append(
                 f"JSON schema: key '{key}' expected {spec['type']}, "
                 f"got {_type_name(value)}"
@@ -1032,9 +1534,19 @@ def validate_json_schema(data: Any, schema: dict[str, Any]) -> list[str]:
             for option in spec["enum"]
         ):
             failures.append(f"JSON schema: key '{key}' value {value!r} not in enum {spec['enum']!r}")
-        if "pattern" in spec and isinstance(value, str):
+        if "pattern" in spec and not isinstance(value, str):
+            failures.append(
+                f"JSON schema: key '{key}' pattern applies to strings, "
+                f"got {_type_name(value)}"
+            )
+        elif "pattern" in spec:
             if not re.search(spec["pattern"], value):
                 failures.append(f"JSON schema: key '{key}' does not match pattern {spec['pattern']!r}")
+        if ("minimum" in spec or "maximum" in spec) and not _is_number(value):
+            failures.append(
+                f"JSON schema: key '{key}' numeric bounds apply to "
+                f"numbers, got {_type_name(value)}"
+            )
         if _is_number(value):
             if "minimum" in spec and value < spec["minimum"]:
                 failures.append(f"JSON schema: key '{key}' value {value} below minimum {spec['minimum']}")
@@ -1050,7 +1562,10 @@ def _parse_json_answer(text: str) -> Any:
             candidate = candidate[len(fence):]
             break
     candidate = candidate.removesuffix("```").strip()
-    return json.loads(candidate)
+    try:
+        return _loads_no_dupes(candidate)
+    except RecursionError as exc:
+        raise json.JSONDecodeError("JSON nested too deeply", candidate, 0) from exc
 
 
 def _parse_tool_arguments(call: dict[str, Any]) -> tuple[Any, str | None]:
@@ -1063,9 +1578,11 @@ def _parse_tool_arguments(call: dict[str, Any]) -> tuple[Any, str | None]:
         return arguments, None
     if isinstance(arguments, str):
         try:
-            return json.loads(arguments), None
-        except json.JSONDecodeError as exc:
-            return None, f"arguments are not valid JSON ({exc.msg})"
+            return _loads_no_dupes(arguments), None
+        except ValueError as exc:
+            return None, f"arguments are not valid JSON ({exc})"
+        except RecursionError:
+            return None, "arguments JSON nested too deeply"
     return None, f"arguments have unexpected type {_type_name(arguments)}"
 
 
@@ -1080,9 +1597,15 @@ def check_tool_calls(
     flagged even without an expected tool.
     """
     declared = declared_tool_names(case)
-    if not declared:
-        return []
     calls = result.get("tool_calls") or []
+    if not declared:
+        if calls:
+            return [
+                "tool-call hallucinated-tool: model called "
+                f"{[c.get('name') for c in calls]} but the case "
+                "declares no tools"
+            ]
+        return []
     failures: list[str] = []
     names = [call.get("name") for call in calls]
     for name in names:
@@ -1092,6 +1615,13 @@ def check_tool_calls(
                 f"declared tools {declared}"
             )
     if case.get("expect_no_tool"):
+        if not calls and result.get("finish_reason") in (
+            "tool_calls", "function_call"
+        ):
+            failures.append(
+                "tool-call over-trigger: finish_reason says tool call "
+                "but a plain text answer was expected"
+            )
         if calls:
             failures.append(
                 "tool-call over-trigger: expected a plain text answer, "
@@ -1105,7 +1635,14 @@ def check_tool_calls(
                 f"tool-call no-call: expected tool {expected!r} "
                 "but the model called no tool"
             )
-        elif expected not in names:
+        elif expected in names:
+            extra = [n for n in names if n in declared][1:] if names.count(expected) else []
+            if extra:
+                failures.append(
+                    f"tool-call extra-tool: expected only {expected!r}, "
+                    f"model also called {extra}"
+                )
+        if calls and expected not in names:
             wrong = [n for n in names if n in declared]
             if wrong:
                 failures.append(
@@ -1113,7 +1650,9 @@ def check_tool_calls(
                     f"model called {wrong}"
                 )
         finish = result.get("finish_reason")
-        if calls and finish is not None and finish != "tool_calls":
+        if calls and finish is not None and finish not in (
+            "tool_calls", "function_call"
+        ):
             failures.append(
                 "tool-call wrong-finish-reason: expected "
                 f"'tool_calls', got {finish!r}"
@@ -1121,6 +1660,8 @@ def check_tool_calls(
     schema = case.get("tool_args_schema")
     for call in calls:
         arguments, error = _parse_tool_arguments(call)
+        if error is None and not isinstance(arguments, dict):
+            error = "arguments must be a JSON object"
         if error is not None:
             failures.append(
                 f"tool-call bad-args: {call.get('name')!r} {error}"
@@ -1171,9 +1712,10 @@ def check_stream(
     if max_ttft is not None:
         observed = metrics.get("first_visible_ms")
         if observed is None:
-            observed = metrics.get("ttft_ms")
-        if observed is None:
-            failures.append("stream ttft: no token arrived")
+            failures.append(
+                "stream ttft: no visible output arrived "
+                "(reasoning/tool tokens do not count)"
+            )
         elif observed > max_ttft:
             failures.append(
                 f"stream ttft: first visible output {observed:.0f}ms "
@@ -1219,7 +1761,7 @@ def check_response(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
     if case.get("expect_json") or "json_schema" in case:
         try:
             parsed = _parse_json_answer(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             failures.append("response is not valid JSON")
         else:
             if "json_schema" in case:
@@ -1232,19 +1774,88 @@ def check_response(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
     return failures
 
 
+def _similarity(a: str, b: str) -> float:
+    """Word-multiset Dice similarity: fast and sane on long or
+    repetitive answers where difflib alignment collapses."""
+    if a == b:
+        return 1.0
+    from collections import Counter
+
+    a = re.sub(r"[*_`#>\[\](){}|~]", "", a).strip().strip(".!?,;:")
+    b = re.sub(r"[*_`#>\[\](){}|~]", "", b).strip().strip(".!?,;:")
+    if a.lower() == b.lower():
+        return 1.0
+    if len(a.split()) < 3 or len(b.split()) < 3:
+        grams_a = Counter(a[i:i + 2] for i in range(len(a) - 1)) or Counter(a)
+        grams_b = Counter(b[i:i + 2] for i in range(len(b) - 1)) or Counter(b)
+        total = sum(grams_a.values()) + sum(grams_b.values())
+        return 2 * sum((grams_a & grams_b).values()) / total if total else 0.0
+    words_a = Counter(re.findall(r"\w+", a.lower(), re.UNICODE))
+    words_b = Counter(re.findall(r"\w+", b.lower(), re.UNICODE))
+    total = sum(words_a.values()) + sum(words_b.values())
+    if not total:
+        return 0.0
+    overlap = sum((words_a & words_b).values())
+    return 2 * overlap / total
+
+
+def _canonical_tool_calls(attempt: dict[str, Any]) -> str:
+    parts = []
+    for call in attempt.get("tool_calls") or []:
+        arguments, error = _parse_tool_arguments(call)
+        rendered = (
+            json.dumps(arguments, sort_keys=True)
+            if error is None else str(call.get("arguments"))
+        )
+        parts.append(f"{call.get('name')}({rendered})")
+    return " ".join(parts)
+
+
 def consistency(texts: list[str]) -> float:
-    """Average pairwise similarity of normalized responses, 0.0-1.0."""
-    normalized = [" ".join(t.lower().split()) for t in texts if t.strip()]
-    if not normalized:
+    """Average pairwise similarity of normalized responses, 0.0-1.0.
+
+    Identical texts short-circuit and pair count is capped by
+    deterministic stride sampling, so repeat=1000 cannot turn this
+    into minutes of quadratic difflib work.
+    """
+    normalized = [" ".join(t.lower().split())[:2000] for t in texts]
+    if not normalized or not any(normalized):
         return 0.0
     if len(normalized) == 1:
         return 1.0
-    ratios = [
-        difflib.SequenceMatcher(None, normalized[i], normalized[j]).ratio()
-        for i in range(len(normalized))
-        for j in range(i + 1, len(normalized))
-    ]
-    return round(statistics.fmean(ratios), 4)
+    if len(set(normalized)) == 1:
+        return 1.0
+    # Weighted by distinct values: proportion matters (half the
+    # answers divergent scores far below one divergent), and the
+    # result is order-invariant.
+    from collections import Counter
+
+    counts = Counter(normalized)
+    distinct = sorted(counts)
+    if len(distinct) == 1:
+        return 1.0
+    total_pairs = len(normalized) * (len(normalized) - 1) / 2
+    weighted = 0.0
+    if len(distinct) <= 50:
+        for i, a in enumerate(distinct):
+            weighted += counts[a] * (counts[a] - 1) / 2
+            for b in distinct[i + 1:]:
+                ratio = _similarity(a, b)
+                weighted += counts[a] * counts[b] * ratio
+    else:
+        # Many distinct: seeded random attempt-pair sampling.
+        # Deterministic for a given multiset (sorted first), and
+        # unbiased under skewed counts.
+        ordered = sorted(normalized)
+        n = len(ordered)
+        rng = random.Random(20261221)
+        sampled = 0.0
+        taken = 500
+        for _ in range(taken):
+            i, j = rng.sample(range(n), 2)
+            sampled += _similarity(ordered[i], ordered[j])
+        return round(sampled / taken, 4)
+    return round(weighted / total_pairs, 4)
 
 
 def percentile(values: list[float], pct: float) -> float:
@@ -1278,9 +1889,14 @@ def _usage_tokens(attempt: dict[str, Any]) -> tuple[int, int]:
         if isinstance(value, bool):
             return 0
         if isinstance(value, int):
-            return max(0, value)
+            return min(max(0, value), 10**12)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.isascii() and stripped.isdigit() and len(stripped) <= 15:
+                return min(int(stripped), 10**12)
+            return 0
         if isinstance(value, float) and math.isfinite(value) and value.is_integer():
-            return max(0, int(value))
+            return min(max(0, int(value)), 10**12)
         return 0
 
     return clean(prompt), clean(completion)
@@ -1364,12 +1980,23 @@ def run_suite(
                 result = dict(caller(case["prompt"], case))
             else:
                 result = dict(caller(case["prompt"]))
+            latency = result.get("latency_ms")
+            result["latency_ms"] = (
+                float(latency)
+                if _is_number(latency) and latency >= 0 else 0.0
+            )
+            if not isinstance(result.get("text"), str):
+                result["text"] = "" if result.get("text") is None else str(result["text"])
             result.setdefault("finish_reason", None)
             result.setdefault("retries", 0)
             result.setdefault("tool_calls", [])
             result.setdefault("stream", None)
             failures = check_response(case, result)
             _, stream_events = check_stream(case, result)
+            failures = [f[:500] for f in failures[:50]] + (
+                [f"+{len(failures) - 50} more failures"]
+                if len(failures) > 50 else []
+            )
             attempts.append({
                 **result,
                 "failures": failures,
@@ -1390,15 +2017,18 @@ def run_suite(
             if scored else 0.0
         )
         consist = consistency([
-            a["text"] or json.dumps(a.get("tool_calls") or [], sort_keys=True)
-            for a in successes
+            "tool:" + _canonical_tool_calls(a)
+            if declared_tool_names(case) and not case.get("expect_no_tool")
+            and a.get("tool_calls")
+            else "text:" + a["text"].strip()
+            for a in scored
         ]) if successes else 0.0
         is_tool_case = bool(declared_tool_names(case))
         tool_failure_counts: dict[str, int] = {}
         tool_pass_rate = None
         if is_tool_case:
             clean = 0
-            for attempt in attempts:
+            for attempt in scored:
                 categories = [
                     tool_failure_category(f) for f in attempt["failures"]
                 ]
@@ -1412,8 +2042,8 @@ def run_suite(
                     total_tool_failures[category] = (
                         total_tool_failures.get(category, 0) + 1
                     )
-            tool_pass_rate = round(clean / repeat, 4)
-            tool_attempts += repeat
+            tool_pass_rate = round(clean / len(scored), 4) if scored else 0.0
+            tool_attempts += len(scored)
             tool_passes += clean
         if case.get("expect_consistency", True):
             score = 100 * (0.4 * success_rate + 0.4 * pass_rate + 0.2 * consist)
@@ -1453,6 +2083,8 @@ def run_suite(
     cost = (total_prompt / 1_000_000) * price_input + (
         total_completion / 1_000_000
     ) * price_output
+    if not math.isfinite(cost):
+        cost = 1e308
     return {
         "suite": suite.get("name", "suite"),
         "tool_version": __version__,
@@ -1482,12 +2114,12 @@ def run_suite(
 def load_baseline(path: str | Path) -> dict[str, Any]:
     """Load a previous --json report to compare against."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = _loads_no_dupes(_read_input_file(path, "baseline file"))
     except FileNotFoundError as exc:
         raise ConfigError(f"baseline file not found: {path}") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, RecursionError) as exc:
         raise ConfigError(f"cannot read baseline file {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise ConfigError(f"baseline file is not valid JSON: {exc}") from exc
     if isinstance(data, dict) and isinstance(data.get("models"), list):
         if len(data["models"]) != 1:
@@ -1496,17 +2128,32 @@ def load_baseline(path: str | Path) -> dict[str, Any]:
                 "use a single-model report as baseline"
             )
         data = data["models"][0]
+    if isinstance(data, dict) and isinstance(data.get("stream"), dict):
+        stream = data["stream"]
+        for key in list(stream.keys()):
+            value = stream.get(key)
+            if value is not None and not (
+                _is_number(value) and abs(value) <= 1e9
+            ):
+                stream[key] = None
+        rate = stream.get("completion_rate")
+        if rate is not None and not 0 <= rate <= 1:
+            stream["completion_rate"] = None
     if not isinstance(data, dict) or not _is_number(data.get("overall_score")):
         raise ConfigError(
             'baseline must be an airt JSON report with a numeric "overall_score"'
         )
-    cases = data.get("cases", [])
+    cases = data.get("cases")
     if not isinstance(cases, list) or not all(
         isinstance(c, dict) and isinstance(c.get("id"), str)
         and _is_number(c.get("score"))
         for c in cases
     ):
         raise ConfigError('baseline "cases" must list objects with "id" and numeric "score"')
+    if not (0 <= data["overall_score"] <= 100) or not all(
+        0 <= c["score"] <= 100 for c in cases
+    ):
+        raise ConfigError('baseline scores must be between 0 and 100')
     ids = [c["id"] for c in cases]
     if len(set(ids)) != len(ids):
         raise ConfigError('baseline "cases" contains duplicate case ids')
@@ -1569,8 +2216,19 @@ def _ms(value: Any) -> str:
 
 
 def _md_cell(value: Any) -> str:
+    text = str(value).encode("utf-8", "replace").decode("utf-8")
+    text = "".join(
+        ch if ch == "\t" or ord(ch) >= 32 and not 127 <= ord(ch) <= 159
+        and ord(ch) not in (0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+                            0x2066, 0x2067, 0x2068, 0x2069, 0x200B,
+                            0x200C, 0x200D, 0xFEFF, 0x061C, 0x200E, 0x200F, 0x2060, 0x2028, 0x2029)
+        else " "
+        for ch in text
+    )
     return (
-        str(value).replace("|", "\\|").replace("`", "'")
+        text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "'")
+        .replace("[", "\\[").replace("]", "\\]")
+        .replace("<", "&lt;").replace(">", "&gt;")
         .replace("\r", " ").replace("\n", " ")
     )
 
@@ -1607,7 +2265,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         overall_rate = report.get("tool_call_pass_rate")
         lines += [
             "",
-            f"Tool-call pass rate: {overall_rate:.0%} overall",
+            f"Tool-call pass rate: {overall_rate:.0%} overall" if overall_rate is not None else "Tool-call pass rate: n/a (all attempts cut)",
             "",
         ]
         for case in tool_cases:
@@ -1756,17 +2414,17 @@ def render_compare_markdown(reports: list[dict[str, Any]]) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(allow_abbrev=False, 
         prog="airt",
         description="Test how reliable an AI chat endpoint really is.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    init = sub.add_parser("init", help="write an example suite file")
+    init = sub.add_parser("init", allow_abbrev=False, help="write an example suite file")
     init.add_argument("path", nargs="?", default="suite.json")
 
-    run = sub.add_parser("run", help="run a suite against an endpoint")
+    run = sub.add_parser("run", allow_abbrev=False, help="run a suite against an endpoint")
     run.add_argument("suite", help="path to the suite JSON file")
     run.add_argument("--mock", action="store_true",
                      help="use the offline mock responder (no API key needed)")
@@ -1805,8 +2463,34 @@ def _validate_run_args(args: argparse.Namespace) -> str | None:
         value = getattr(args, flag)
         if value is not None and not math.isfinite(value):
             return f"--{flag.replace('_', '-')} must be a finite number"
-    if not args.mock and not args.base_url.startswith(("http://", "https://")):
-        return "--base-url must start with http:// or https://"
+    if not args.mock:
+        try:
+            parsed = urllib.parse.urlparse(args.base_url)
+            hostname = parsed.hostname
+            port = parsed.port
+        except ValueError:
+            return "--base-url is not a valid URL"
+        if port is not None and not 1 <= port <= 65535:
+            return "--base-url port must be between 1 and 65535"
+        if not hostname:
+            return "--base-url must include a host"
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc \
+                or parsed.username or parsed.password \
+                or parsed.query or parsed.fragment \
+                or any(ch.isspace() for ch in args.base_url):
+            return "--base-url must be an http(s) URL with a host"
+    if not 0 <= args.min_score <= 100:
+        return "--min-score must be between 0 and 100"
+    if args.retries > 20:
+        return "--retries must be <= 20"
+    if not 0 <= args.temperature <= 2:
+        return "--temperature must be between 0 and 2"
+    if args.timeout > 3600:
+        return "--timeout must be <= 3600"
+    if args.price_input > 1e6 or args.price_output > 1e6:
+        return "--price-input/--price-output must be <= 1000000"
+    if args.retry_base_delay > 60:
+        return "--retry-base-delay must be <= 60"
     if args.retries < 0:
         return "--retries must be >= 0"
     if args.retry_base_delay < 0:
@@ -1820,6 +2504,25 @@ def _validate_run_args(args: argparse.Namespace) -> str | None:
     if args.max_score_drop < 0:
         return "--max-score-drop must be >= 0"
     return None
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats anywhere (raw provider usage or
+    tool arguments can carry NaN/Infinity) so the JSON report is
+    valid for strict parsers. Iterative with a depth cap, so
+    hostile nesting cannot crash report writing."""
+    def convert(node: Any, depth: int) -> Any:
+        if isinstance(node, float) and not math.isfinite(node):
+            return None
+        if depth > 100:
+            return "[truncated: nested too deeply]"
+        if isinstance(node, dict):
+            return {k: convert(v, depth + 1) for k, v in node.items()}
+        if isinstance(node, list):
+            return [convert(v, depth + 1) for v in node]
+        return node
+
+    return convert(value, 0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1845,13 +2548,21 @@ def main(argv: list[str] | None = None) -> int:
         suite = load_suite(args.suite)
         baseline = load_baseline(args.baseline) if args.baseline else None
     except ConfigError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_md_cell(exc)}", file=sys.stderr)
         return 2
 
-    models = args.model or (["mock"] if args.mock else ["gpt-4o-mini"])
+    models = list(dict.fromkeys(
+        args.model or (["mock"] if args.mock else ["gpt-4o-mini"])
+    ))
     api_key = ""
     if not args.mock:
-        api_key = os.environ.get(args.api_key_env, "")
+        api_key = os.environ.get(args.api_key_env, "").strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+            print(
+                f"error: ${args.api_key_env} contains control characters",
+                file=sys.stderr,
+            )
+            return 2
         if not api_key:
             print(
                 f"error: ${args.api_key_env} is not set "
@@ -1860,6 +2571,39 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
+    def _same_file(a: str, b: str | None) -> bool:
+        if not b:
+            return False
+        if Path(a).resolve() == Path(b).resolve():
+            return True
+        try:
+            return Path(a).exists() and Path(b).exists() and \
+                Path(a).samefile(Path(b))
+        except OSError:
+            return False
+
+    for out_path in (args.report, args.json_path):
+        if out_path and Path(out_path).exists() \
+                and not Path(out_path).is_file():
+            print(f"error: output path {out_path} is not a regular file",
+                  file=sys.stderr)
+            return 2
+        if out_path and not Path(out_path).parent.is_dir():
+            print(f"error: output directory does not exist: {Path(out_path).parent}",
+                  file=sys.stderr)
+            return 2
+        if out_path and (_same_file(out_path, args.suite)
+                         or _same_file(out_path, args.baseline)):
+            print(
+                f"error: output path {out_path} would overwrite an input file",
+                file=sys.stderr,
+            )
+            return 2
+    if args.report and args.json_path and \
+            _same_file(args.report, args.json_path):
+        print("error: --report and --json must be different files",
+              file=sys.stderr)
+        return 2
     reports = []
     for model in models:
         caller: Caller = (
@@ -1896,7 +2640,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.report).write_text(markdown, encoding="utf-8")
         if args.json_path:
             Path(args.json_path).write_text(
-                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+                json.dumps(_json_safe(payload), indent=2, allow_nan=False)
+                + "\n", encoding="utf-8"
             )
     except OSError as exc:
         print(f"error: cannot write output file: {exc}", file=sys.stderr)
@@ -1907,7 +2652,7 @@ def main(argv: list[str] | None = None) -> int:
 def _gate(reports: list[dict[str, Any]], args: argparse.Namespace) -> int:
     failed = False
     for report in reports:
-        label = report.get("model") or "model"
+        label = _md_cell(report.get("model") or "model")
         if report["overall_score"] < args.min_score:
             print(
                 f"FAIL: {label} score {report['overall_score']} "
@@ -1934,11 +2679,14 @@ def _gate(reports: list[dict[str, Any]], args: argparse.Namespace) -> int:
     if failed:
         return 1
     scores = ", ".join(
-        f"{r.get('model')}={r['overall_score']}" for r in reports
+        f"{_md_cell(r.get('model'))}={r['overall_score']}" for r in reports
     )
     print(f"PASS: {scores} >= min-score {args.min_score}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        raise SystemExit(141)

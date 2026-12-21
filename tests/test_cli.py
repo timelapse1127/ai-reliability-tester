@@ -10,7 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ai_reliability_tester.cli import (  # noqa: E402
     ConfigError,
+    _consume_stream,
     check_response,
+    check_tool_calls,
     check_stream,
     iter_sse_data,
     check_tool_calls,
@@ -410,12 +412,15 @@ class CliGateTests(unittest.TestCase):
             # Mock scores 100, so no drop: passes.
             self.assertEqual(
                 main(["run", suite, "--mock", "--baseline", str(baseline)]), 0)
-            baseline.write_text(json.dumps(
-                {"overall_score": 110.0,
-                 "cases": [{"id": "cap", "score": 110.0}]}),
+            # Same baseline, but the suite now expects a wrong answer:
+            # score drops far past the allowed regression.
+            Path(suite).write_text(json.dumps({"name": "t", "cases": [
+                {"id": "cap", "prompt": "What is the capital of Indonesia?",
+                 "repeat": 2, "contains": ["Bandung"]}]}),
                 encoding="utf-8")
             self.assertEqual(
-                main(["run", suite, "--mock", "--baseline", str(baseline)]), 1)
+                main(["run", suite, "--mock", "--baseline", str(baseline),
+                      "--min-score", "0"]), 1)
 
     def test_invalid_baseline_exit_2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -802,7 +807,9 @@ class StreamHttpTests(unittest.TestCase):
         result, seen = stream_caller(lines, step=clock_step, fail_at=2,
                                      exc=TimeoutError("timed out"),
                                      stall_ms=1000)
-        self.assertEqual(seen["socket_timeout"], 1.0)
+        # Header phase gets the overall timeout; stall is enforced
+        # per-read inside _consume_stream, not by the opener.
+        self.assertEqual(seen["socket_timeout"], 60.0)
         self.assertEqual(result["stream"]["termination"], "stalled")
         failures, _ = check_stream(STREAM_CASE, result)
         self.assertTrue(any("stalled" in f for f in failures))
@@ -1059,6 +1066,96 @@ class AuditRegressionTests(unittest.TestCase):
         schema = {"properties": {"n": {"enum": [1]}}}
         self.assertTrue(validate_json_schema({"n": True}, schema))
         self.assertEqual(validate_json_schema({"n": 1}, schema), [])
+
+
+
+class AuditRound2RegressionTests(unittest.TestCase):
+    def test_huge_int_and_deep_json_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "suite.json"
+            path.write_text(
+                '{"cases": [{"prompt": "q", "max_latency_ms": 1'
+                + "0" * 400 + "}]}")
+            load_suite(path)  # huge int budget is valid, no crash
+            path.write_text("[" * 10000 + "]" * 10000)
+            with self.assertRaises(ConfigError):
+                load_suite(path)
+        result = {"text": "[" * 10000 + "]" * 10000, "error": None,
+                  "latency_ms": 1, "finish_reason": "stop",
+                  "tool_calls": []}
+        self.assertTrue(check_response({"expect_json": True}, result))
+
+    def test_base_url_and_min_score_validation(self):
+        self.assertEqual(main(["run", "examples/suite.json",
+                               "--base-url", "https://exa mple.com/v1"]), 2)
+        self.assertEqual(main(["run", "examples/suite.json", "--mock",
+                               "--min-score", "-5"]), 2)
+        self.assertEqual(main(["run", "examples/suite.json", "--mock",
+                               "--retries", "2000"]), 2)
+
+
+
+class AuditRound3RegressionTests(unittest.TestCase):
+    def test_repeat_cap_and_output_clobber_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "suite.json"
+            path.write_text(json.dumps({"cases": [
+                {"prompt": "q", "repeat": 100000}]}))
+            with self.assertRaises(ConfigError):
+                load_suite(path)
+            path.write_text(json.dumps({"cases": [{"prompt": "q"}]}))
+            self.assertEqual(
+                main(["run", str(path), "--mock",
+                      "--report", str(path)]), 2)
+            self.assertIn("cases", path.read_text())
+
+    def test_nan_usage_report_is_strict_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite = Path(tmp) / "suite.json"
+            suite.write_text(json.dumps({"cases": [{"prompt": "q"}]}))
+            out = Path(tmp) / "out.json"
+            self.assertEqual(main(["run", str(suite), "--mock",
+                                   "--json", str(out)]), 0)
+            json.loads(out.read_text(),
+                       parse_constant=lambda c: (_ for _ in ()).throw(
+                           ValueError(c)))
+
+
+
+class AuditRound6RegressionTests(unittest.TestCase):
+    def test_extra_tool_call_fails(self):
+        case = {"tools": [
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": "delete_file"}}],
+            "expect_tool": "get_weather"}
+        result = {"text": "", "error": None, "latency_ms": 1,
+                  "finish_reason": "tool_calls",
+                  "tool_calls": [
+                      {"name": "get_weather", "arguments": "{}"},
+                      {"name": "delete_file", "arguments": "{}"}]}
+        failures = check_tool_calls(case, result)
+        self.assertTrue(any("extra-tool" in f for f in failures))
+
+    def test_consistency_identical_fast_and_schema_type_mismatch(self):
+        self.assertEqual(consistency(["same answer"] * 1000), 1.0)
+        schema = {"properties": {"n": {"pattern": "^a"}}}
+        self.assertTrue(validate_json_schema({"n": 123}, schema))
+        schema = {"properties": {"n": {"minimum": 10}}}
+        self.assertTrue(validate_json_schema({"n": "high"}, schema))
+
+
+class Read1StreamRegressionTests(unittest.TestCase):
+    def test_real_read1_path(self):
+        import io
+        body = (
+            'data: {"choices":[{"delta":{"content":"Jakarta"},'
+            '"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        ).encode()
+        response = io.BytesIO(body)
+        response.headers = {}
+        result = _consume_stream(response, 0.0, 5, 10000, lambda: 0.0, 0)
+        self.assertEqual(result["text"], "Jakarta")
+        self.assertEqual(result["stream"]["termination"], "complete")
 
 
 if __name__ == "__main__":
