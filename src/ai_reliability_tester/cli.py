@@ -1039,9 +1039,10 @@ def http_caller(
                         return _scrub_result(_consume_stream(
                             response, start, timeout, stall_ms, clock, attempt,
                             ttft_start=attempt_start, scrub=scrub,
+                            deadline=attempt_start + timeout,
                         ), scrub)
                     body = json.loads(
-                        _read_body(response, start + timeout, clock)
+                        _read_body(response, attempt_start + timeout, clock)
                         .decode("utf-8")
                     )
                 break
@@ -1206,6 +1207,7 @@ def _consume_stream(
     retries: int,
     ttft_start: float | None = None,
     scrub: Callable[[str], str] = lambda text: text,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Read one SSE response, classifying how it ended.
 
@@ -1217,7 +1219,9 @@ def _consume_stream(
     Deadlines are enforced per byte-chunk, so a drip without
     newlines cannot hang past the overall timeout or stall limit.
     """
-    _watchdog = _socket_watchdog(response, start + timeout - clock())
+    if deadline is None:
+        deadline = start + timeout
+    _watchdog = _socket_watchdog(response, deadline - clock())
     collector = _StreamCollector(start if ttft_start is None else ttft_start)
     termination: str | None = None
     detail: str | None = None
@@ -1257,7 +1261,7 @@ def _consume_stream(
                     _set_socket_timeout(grace_deadline - clock())
                 else:
                     _set_socket_timeout(
-                        min(stall_ms / 1000, start + timeout - clock())
+                        min(stall_ms / 1000, deadline - clock())
                     )
                 chunk = response.read1(65536)
                 wire_bytes += len(chunk)
@@ -1327,7 +1331,7 @@ def _consume_stream(
         if collector.done:
             return True
         if collector.finish_reason:
-            grace_deadline = min(clock() + min(2.0, stall_ms / 1000), start + timeout)
+            grace_deadline = min(clock() + min(2.0, stall_ms / 1000), deadline)
         return False
 
     def handle_line(raw: bytes) -> bool:
@@ -1636,7 +1640,12 @@ def check_tool_calls(
                 "but the model called no tool"
             )
         elif expected in names:
-            extra = [n for n in names if n in declared][1:] if names.count(expected) else []
+            extra = [n for n in names if n in declared and n != expected]
+            if names.count(expected) > 1:
+                failures.append(
+                    f"tool-call extra-tool: expected exactly one call "
+                    f"to {expected!r}, got {names.count(expected)}"
+                )
             if extra:
                 failures.append(
                     f"tool-call extra-tool: expected only {expected!r}, "
@@ -1711,6 +1720,8 @@ def check_stream(
     max_ttft = case.get("max_ttft_ms")
     if max_ttft is not None:
         observed = metrics.get("first_visible_ms")
+        if observed is None and result.get("tool_calls"):
+            observed = metrics.get("ttft_ms")
         if observed is None:
             failures.append(
                 "stream ttft: no visible output arrived "
