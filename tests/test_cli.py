@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ai_reliability_tester.cli import (  # noqa: E402
     ConfigError,
     _consume_stream,
+    _success_result,
     check_response,
     check_tool_calls,
     check_stream,
@@ -1156,6 +1157,127 @@ class Read1StreamRegressionTests(unittest.TestCase):
         result = _consume_stream(response, 0.0, 5, 10000, lambda: 0.0, 0)
         self.assertEqual(result["text"], "Jakarta")
         self.assertEqual(result["stream"]["termination"], "complete")
+
+
+class NimAuditRegressionTests(unittest.TestCase):
+    def test_stream_timeout_uses_per_attempt_deadline_after_retry(self):
+        # First attempt + backoff ate 8s; the retry starts at t=8 with
+        # a 10s per-attempt timeout (deadline t=18). A valid chunk at
+        # t=11 is 3s into the retry and must not time out.
+        class FakeResp:
+            headers = {}
+
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def read1(self, n):
+                return self.lines.pop(0) if self.lines else b""
+
+        times = iter([8.0, 8.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0])
+        resp = FakeResp([
+            b'data: {"choices":[{"delta":{"content":"halo"},'
+            b'"finish_reason":"stop"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ])
+        result = _consume_stream(
+            resp, start=0.0, timeout=10.0, stall_ms=10000,
+            clock=lambda: next(times, 11.0), retries=1,
+            ttft_start=8.0, deadline=18.0,
+        )
+        self.assertEqual(result["stream"]["termination"], "complete")
+        self.assertEqual(result["text"], "halo")
+        self.assertIsNone(result["error"])
+
+    def test_stream_still_times_out_past_attempt_deadline(self):
+        class FakeResp:
+            headers = {}
+
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def read1(self, n):
+                return self.lines.pop(0) if self.lines else b""
+
+        times = iter([8.0, 8.0, 19.0, 19.0, 19.0])
+        resp = FakeResp([
+            b'data: {"choices":[{"delta":{"content":"late"},'
+            b'"finish_reason":"stop"}]}\n\n',
+        ])
+        result = _consume_stream(
+            resp, start=0.0, timeout=10.0, stall_ms=10000,
+            clock=lambda: next(times, 19.0), retries=1,
+            ttft_start=8.0, deadline=18.0,
+        )
+        self.assertEqual(result["stream"]["termination"], "timeout")
+
+    def _load_tool_suite(self, parameters):
+        suite = {"cases": [{
+            "id": "t", "prompt": "cuaca Jakarta?",
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather", "parameters": parameters}}],
+            "expect_tool": "get_weather",
+        }]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "suite.json"
+            path.write_text(json.dumps(suite))
+            return load_suite(path)
+
+    def test_tool_parameters_validated_like_json_schema(self):
+        bad = [
+            {"type": "object", "properties": {"city": {"type": "str"}}},
+            {"type": "object", "properties": {"days": {"type": "integerz"}}},
+            {"type": "object",
+             "properties": {"city": {"type": "string", "pattern": "["}}},
+            {"type": "object",
+             "properties": {"days": {"type": "integer",
+                                     "minimum": 10, "maximum": 1}}},
+            {"type": "object", "properties": {"city": {"type": "string"}},
+             "required": ["city", "city"]},
+            {"type": "object", "properties": {"city": {"type": "string"}},
+             "required": ["city", "ghost"]},
+            {"type": "object", "bogus_key": 1,
+             "properties": {"city": {"type": "string"}}},
+            {"type": "str", "properties": {"city": {"type": "string"}}},
+            {"type": "object",
+             "properties": {"city": {"type": "string", "enum": []}}},
+            {"type": "object",
+             "properties": {"city": {"type": "string", "bogus": 1}}},
+        ]
+        for parameters in bad:
+            with self.subTest(parameters=parameters):
+                with self.assertRaises(ConfigError):
+                    self._load_tool_suite(parameters)
+
+    def test_tool_parameters_legit_schema_accepted(self):
+        loaded = self._load_tool_suite({
+            "type": "object",
+            "description": "Weather lookup arguments.",
+            "additionalProperties": False,
+            "properties": {
+                "city": {"type": "string", "description": "City name.",
+                         "enum": ["Jakarta", "Bandung"]},
+                "days": {"type": "integer", "minimum": 1, "maximum": 7},
+            },
+            "required": ["city"],
+        })
+        self.assertEqual(loaded["cases"][0]["expect_tool"], "get_weather")
+
+    def test_provider_error_with_choices_is_not_a_success(self):
+        body = {"error": {"message": "rate limited"},
+                "choices": [{"message": {"content": "halo"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1}}
+        result = _success_result(0.0, body, 0, clock=lambda: 0.1)
+        self.assertIn("rate limited", result["error"])
+        self.assertEqual(result["text"], "")
+
+    def test_null_provider_error_with_choices_still_succeeds(self):
+        body = {"error": None,
+                "choices": [{"message": {"content": "halo"},
+                             "finish_reason": "stop"}]}
+        result = _success_result(0.0, body, 0, clock=lambda: 0.1)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["text"], "halo")
 
 
 if __name__ == "__main__":

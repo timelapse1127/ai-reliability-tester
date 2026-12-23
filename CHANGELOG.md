@@ -36,6 +36,14 @@ dies halfway is not always the model's fault.
   mid-read connection deaths are attempt errors, not tracebacks;
   negative usage cannot make negative cost; inter-token summary
   weights by content gaps; content_filter fails checks.
+- Stream timeout is enforced against the per-attempt deadline, so
+  a healthy retry after backoff is no longer declared timed out
+  from the original request start; tool `parameters` schemas are
+  validated as strictly as `json_schema` (unknown types/keys,
+  invalid patterns, inverted bounds, duplicate or orphan
+  `required` are config errors); a response body that declares a
+  provider `error` is recorded as an error even when it also
+  carries `choices`, never scored as a success.
 
 ## 0.3.0
 

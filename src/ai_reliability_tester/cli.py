@@ -137,6 +137,11 @@ TOOL_FAILURE_CATEGORIES = (
 )
 SCHEMA_KEYS = {"required", "properties", "additional_properties"}
 PROPERTY_KEYS = {"type", "enum", "pattern", "minimum", "maximum"}
+# Tool parameters are a JSON-schema object sent to the provider, so
+# they also allow the standard description/additionalProperties keys.
+PARAMETER_KEYS = {"type", "properties", "required", "description",
+                  "additionalProperties"}
+PARAMETER_PROPERTY_KEYS = PROPERTY_KEYS | {"description"}
 SCHEMA_TYPES = {"string", "number", "integer", "boolean", "object", "array"}
 
 
@@ -167,13 +172,20 @@ def _validate_schema(schema: Any, where: str, label: str = "json_schema") -> Non
         _validate_property(key, spec, where, label)
 
 
-def _validate_property(key: str, spec: Any, where: str, label: str = "json_schema") -> None:
+def _validate_property(
+    key: str, spec: Any, where: str, label: str = "json_schema",
+    allowed_keys: set[str] = PROPERTY_KEYS,
+) -> None:
     if not isinstance(spec, dict):
         raise ConfigError(f'{where}: {label} property "{key}" must be an object')
-    unknown = set(spec) - PROPERTY_KEYS
+    unknown = set(spec) - allowed_keys
     if unknown:
         raise ConfigError(
             f'{where}: unknown key(s) {sorted(unknown)} in {label} property "{key}"'
+        )
+    if "description" in spec and not isinstance(spec["description"], str):
+        raise ConfigError(
+            f'{where}: {label} property "{key}" description must be a string'
         )
     if "type" in spec and not (isinstance(spec["type"], str) and spec["type"] in SCHEMA_TYPES):
         raise ConfigError(
@@ -249,14 +261,41 @@ def _validate_tools(case: dict[str, Any], where: str) -> None:
                 parameters = function["parameters"]
                 if not isinstance(parameters, dict):
                     raise ConfigError(f'{where}: tool "{name}" parameters must be an object')
-                properties = parameters.get("properties", {})
-                if not isinstance(properties, dict) or not all(
-                    isinstance(v, dict)
-                    and ("enum" not in v or isinstance(v["enum"], list))
-                    for v in properties.values()
+                unknown = set(parameters) - PARAMETER_KEYS
+                if unknown:
+                    raise ConfigError(
+                        f'{where}: unknown key(s) {sorted(unknown)} in '
+                        f'tool "{name}" parameters (typo?)'
+                    )
+                if parameters.get("type", "object") != "object":
+                    raise ConfigError(
+                        f'{where}: tool "{name}" parameters "type" must be '
+                        f'"object", got {parameters.get("type")!r}'
+                    )
+                if "description" in parameters and not isinstance(
+                    parameters["description"], str
                 ):
                     raise ConfigError(
+                        f'{where}: tool "{name}" parameters description '
+                        "must be a string"
+                    )
+                if "additionalProperties" in parameters and not isinstance(
+                    parameters["additionalProperties"], bool
+                ):
+                    raise ConfigError(
+                        f'{where}: tool "{name}" parameters '
+                        '"additionalProperties" must be true or false'
+                    )
+                properties = parameters.get("properties", {})
+                if not isinstance(properties, dict):
+                    raise ConfigError(
                         f'{where}: tool "{name}" parameters.properties must be an object'
+                    )
+                for key, spec in properties.items():
+                    _validate_property(
+                        key, spec, where,
+                        label=f'tool "{name}" parameters',
+                        allowed_keys=PARAMETER_PROPERTY_KEYS,
                     )
                 required = parameters.get("required", [])
                 if not isinstance(required, list) or not all(
@@ -264,6 +303,16 @@ def _validate_tools(case: dict[str, Any], where: str) -> None:
                 ):
                     raise ConfigError(
                         f'{where}: tool "{name}" parameters.required must be a list of strings'
+                    )
+                if len(set(required)) != len(required):
+                    raise ConfigError(
+                        f'{where}: tool "{name}" parameters.required has duplicates'
+                    )
+                orphan = [k for k in required if k not in properties]
+                if orphan:
+                    raise ConfigError(
+                        f'{where}: tool "{name}" parameters.required '
+                        f"name(s) not in properties: {orphan}"
                     )
             if "strict" in function and not isinstance(function["strict"], bool):
                 raise ConfigError(f'{where}: tool "{name}" strict must be true or false')
@@ -1161,11 +1210,13 @@ def _success_result(
         return _error_result(
             start, "unexpected response shape (not an object)", retries, clock
         )
-    if isinstance(body.get("error"), (dict, str)) and not body.get("choices"):
+    # A body that declares an error is an error, even when it also
+    # carries choices: never let it score as a success.
+    if isinstance(body.get("error"), (dict, str)) and body["error"]:
         err = body["error"]
         message = err.get("message") if isinstance(err, dict) else err
         return _error_result(
-            start, f"provider error: {message}", retries, clock
+            start, f"provider error: {message or 'unknown'}", retries, clock
         )
     try:
         choice = body["choices"][0]
@@ -1286,7 +1337,7 @@ def _consume_stream(
                     if not produced:
                         if wire_bytes > 64 * 1024 * 1024:
                             raise ValueError("stream wire bytes exceed 64 MiB cap")
-                        if clock() - start > timeout:
+                        if clock() > deadline:
                             raise TimeoutError(
                                 f"overall timeout {timeout}s exceeded mid-stream"
                             )
@@ -1366,7 +1417,7 @@ def _consume_stream(
                 break
             if grace_deadline is not None and now > grace_deadline:
                 break
-            if grace_deadline is None and now - start > timeout:
+            if grace_deadline is None and now > deadline:
                 termination = "timeout"
                 detail = f"overall timeout {timeout}s exceeded mid-stream"
                 break
@@ -1381,7 +1432,7 @@ def _consume_stream(
                 lines = buffer.split(b"\n")
                 buffer = lines.pop()
                 for raw_line in lines:
-                    if grace_deadline is None and clock() - start > timeout:
+                    if grace_deadline is None and clock() > deadline:
                         termination = "timeout"
                         detail = f"overall timeout {timeout}s exceeded mid-stream"
                         done_reading = True
@@ -1426,7 +1477,7 @@ def _consume_stream(
             termination, detail = "provider", collector.provider_error
         elif collector.done or collector.finish_reason:
             termination = None  # resolved as complete below
-        elif isinstance(exc, TimeoutError) and now - start >= timeout:
+        elif isinstance(exc, TimeoutError) and now >= deadline:
             termination = "timeout"
             detail = f"overall timeout {timeout}s exceeded"
         elif isinstance(exc, TimeoutError) and \
