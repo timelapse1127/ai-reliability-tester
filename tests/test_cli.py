@@ -1159,7 +1159,7 @@ class Read1StreamRegressionTests(unittest.TestCase):
         self.assertEqual(result["stream"]["termination"], "complete")
 
 
-class NimAuditRegressionTests(unittest.TestCase):
+class RetryDeadlineAndSchemaRegressionTests(unittest.TestCase):
     def test_stream_timeout_uses_per_attempt_deadline_after_retry(self):
         # First attempt + backoff ate 8s; the retry starts at t=8 with
         # a 10s per-attempt timeout (deadline t=18). A valid chunk at
